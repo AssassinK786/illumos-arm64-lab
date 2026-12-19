@@ -1,21 +1,36 @@
 # Raspberry Pi 5 illumos platform: consolidated engineering plan
 
 **Status:** Active research and engineering plan  
-**Primary workspace:** `AssassinK786/illumos-arm64-lab`  
+**Public project:** `AssassinK786/illumos-pi5-arm64`  
+**Private engineering workspace:** `AssassinK786/illumos-arm64-lab`  
 **Target illumos source:** `richlowe/illumos-gate:arm64-gate`  
 **Initial hardware target:** Raspberry Pi 5 (BCM2712 + RP1)
 
 ## Repository decision
 
-Use this repository as the single source of truth for the Raspberry Pi 5 illumos effort.
+Maintain two repositories with deliberately different responsibilities.
 
-- `research/`: source audits, hardware evidence, provenance, and architecture decisions.
-- `docs/`: consolidated implementation plan, design records, and validation results.
-- `patches/`: small, reviewable patch series intended for the illumos source tree.
-- `scripts/`: reproducible validation and build helpers.
-- `.github/workflows/`: source-level checks and CI orchestration.
+### Public: illumos-pi5-arm64
+The polished, reviewable project intended for public collaboration:
+- Reviewed architecture and hardware documentation.
+- Reviewed patches and implementation proposals.
+- Public CI, reproducible validation and build instructions.
+- Source provenance, licensing notices and attribution.
+- Progress reports that clearly distinguish research, compile tests, boots and hardware validation.
+- Upstream contribution tracking.
 
-The separate `illumos-pi5-arm64` repository contains useful material: the initial Pi 5 platform audit, pinned BCM2712/RP1 device-tree and PCIe investigation, OS portability/licensing audit, platform manifest, and CI checks. Do not continue adding parallel research or implementation to that repository. Preserve it as a historical/legacy project record until its useful content is migrated and verified. Do not delete it as part of this consolidation.
+### Private: illumos-arm64-lab
+The engineering workspace:
+- Exploratory research and source/API audits.
+- Prototypes, experiments and unreviewed code.
+- Internal debugging notes, raw logs and incomplete test results.
+- Work-in-progress architecture decisions and build experiments.
+
+### Promotion workflow
+
+Private lab → technical review → provenance/licensing review → reproducible validation → public pull request.
+
+Do not mirror or automatically publish the private repository. Promote only material that is technically reviewed, appropriately licensed, free of secrets/private data, and useful to public contributors. Keep both repositories; do not delete either as part of this workflow. Repository visibility changes are an explicit owner action and are not performed by this plan.
 
 ## What exists today
 
@@ -28,7 +43,7 @@ The separate `illumos-pi5-arm64` repository contains useful material: the initia
 ## Architectural facts that drive the design
 
 - Pi 5 uses a GIC-400/GICv2 configuration in the pinned board DTS. Do not select GICv3 merely because the source tree also has GICv3 and ITS drivers.
-- BCM2712 describes multiple PCIe root complexes. The board file enables PCIe1 and PCIe2; PCIe2 connects RP1. Keep external PCIe/NVMe work separate from the firmware-established RP1 link.
+- BCM2712 describes multiple PCIe root complexes. Keep external PCIe/NVMe work separate from the firmware-established RP1 link.
 - RP1 is a PCIe endpoint with its own child peripheral bus, address translation, DMA translation, local interrupt domain, and MSI-X behavior. Its child addresses are not CPU physical addresses.
 - BCM2712 MIP is not GICv2m, GICv3 ITS, or GICv3 MBI. It needs a controller implementation matching its two-resource, doorbell, offset, and MSI-range semantics.
 - illumos already has generic FDT interrupt-parent/interrupt-map and MSI-parent/MSI-map resolution. That does not automatically provide an RP1 controller driver or source-to-MSI-X translation.
@@ -37,12 +52,13 @@ The separate `illumos-pi5-arm64` repository contains useful material: the initia
 
 ## Work sequence
 
-### Gate 0 — source and repository hygiene
+### Gate 0 — repository and source hygiene
 
+- Keep the public/private split above.
 - Record exact outer bootstrap repository and inner illumos source SHAs.
 - Record `git status --short`, `git diff`, and untracked files before every source modification.
 - Preserve existing user changes. Never reset or clean them to simplify a build.
-- All work happens on feature branches with PR review; no direct edits to `main`.
+- Use feature branches and PR review; no direct edits to `main`.
 
 ### Gate 1 — complete source/API audit (no hardware required)
 
@@ -52,7 +68,7 @@ The separate `illumos-pi5-arm64` repository contains useful material: the initia
 - Trace PCI config-space, BAR allocation, bus numbering and firmware-owned link handling for an already-enumerated PCIe endpoint.
 - Trace DDI MSI/MSI-X programming lifecycle and the RP1 local interrupt-domain contract.
 - Inspect exact OpenBSD 7.8 release source/CVS revisions and complete helper/header dependency closure for any candidate BSD code.
-- Review the exact history and license provenance of Linux DTS files with absent SPDX headers or mixed include chains.
+- Review exact history and license provenance of Linux DTS files with absent SPDX headers or mixed include chains.
 - Keep Linux GPL driver code clean-room-only. Do not copy it into CDDL illumos files.
 
 ### Gate 2 — offline validation (no Pi 5 required)
@@ -67,7 +83,6 @@ The separate `illumos-pi5-arm64` repository contains useful material: the initia
 ### Gate 3 — first kernel implementation (after Gates 1 and 2)
 
 Implement in separate, narrow PRs:
-
 1. Pi 5 platform registration and early boot/FDT support.
 2. BCM2712 PCIe host-controller detection and safe read-only diagnostics. Do not reset or reprogram PCIe2 until firmware ownership is understood.
 3. BCM2712 MIP interrupt-controller driver using the illumos DDI lifecycle and correct parent GIC integration.
@@ -83,12 +98,13 @@ Hardware is required for:
 - MIP register behavior and actual MSI delivery to GIC.
 - RP1 local interrupt trigger/acknowledgement behavior.
 - DMA coherency, address translation and IOMMU isolation.
-- serial-console kernel boot and peripheral attach.
+- Serial-console kernel boot and peripheral attach.
 
 No source-only or QEMU result can be represented as proof of these silicon behaviors.
 
 ## CI policy
 
+- Initial CI target is Raspberry Pi 5 only. Arduino UNO Q remains a planned future platform and must not appear in the initial CI matrix.
 - Linux-hosted CI may run static/source checks, pinned DTB compilation, pure logic tests and generic cross-toolchain smoke tests.
 - Full illumos ARM64 build requires a controlled OmniOS/OpenIndiana-compatible build environment based on the bootstrap project's actual requirements.
 - A Pi 5 bootable image gate requires a real Pi 5 boot artifact/firmware/DTB assembly path; a generic AArch64 object is not a boot image.
@@ -97,9 +113,11 @@ No source-only or QEMU result can be represented as proof of these silicon behav
 
 ## Reference audit records
 
+Private lab research includes:
 - `research/project-malum-bcm2712-rp1-audit.md`
 - `docs/illumos-fdt-interrupt-routing-and-ci.md`
-- Bring the initial Pi 5 audit, BCM2712/RP1 DTS/PCIe investigation, and BSD/Linux portability audit from `illumos-pi5-arm64` into this repository after exact source checks and careful consolidation. Keep source pins, license notices, open questions and non-claims intact; do not paste duplicate or conflicting summaries.
+
+Promote reviewed, appropriately licensed summaries and implementation work into `illumos-pi5-arm64` through explicit pull requests. Preserve source pins, license notices, open questions and non-claims; do not paste duplicate or conflicting summaries.
 
 ## Explicit non-claims
 
