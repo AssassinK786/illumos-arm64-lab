@@ -72,6 +72,8 @@ def parse_ranges(
             raise MipConfigError(f"tuple {index} parent INTID arithmetic overflows")
         if local + count > UINT32_MAX + 1:
             raise MipConfigError("local vector namespace overflows")
+        if local + msi_offset + count - 1 > UINT32_MAX:
+            raise MipConfigError("message-data arithmetic overflows")
         candidate = MsiRange(parent, base, count, local, trigger)
         for old in result:
             if old.parent == parent:
