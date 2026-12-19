@@ -99,6 +99,19 @@ The existing BCM2711 driver is useful for illumos conventions and the PCI nexus 
 5. **Implement the smallest vertical slice.** First aim for safe detection and read-only diagnostics. Then add a bounded MIP controller abstraction and one interrupt path only after the framework integration and register semantics are proven. Keep PCIe1/NVMe bring-up separate.
 6. **Test incrementally.** Add host tests for pure FDT validation, vector/range arithmetic, and register sequencing with fake MMIO. Compile the smallest affected illumos objects. Hardware interrupt delivery must be tested on an identified Pi 5; QEMU or host tests do not prove silicon behavior.
 
+
+## Additional illumos interrupt-framework findings
+
+A targeted read of the full upstream files narrows the integration point:
+
+- `gicv3_its.c` implements a `bus_intr_op` entry point (`gicv3_its_intr_ops`, around line 1199) and advertises `DDI_INTR_TYPE_MSI | DDI_INTR_TYPE_MSIX` through `DDI_INTROP_SUPPORTED_TYPES` (around line 1262). Its module description explicitly says the ITS is an interrupt-operations nexus and does not enumerate child devices (around line 1901).
+- The ITS path obtains MSI address/data for the PCI nexus to program. It uses the GIC ITS doorbell and EventID-to-LPI translation; this is structurally different from MIP's fixed message aperture and MIP-vector-to-GIC-SPI delivery.
+- `bcm2711_pcie.c` implements `bcm2711_pcie_intr_ops` (around line 704), delegates common operations to `pcierc_intr_ops`, then augments mask/enable operations for BCM2711's local INTx controller. The attach path explicitly removes MSI-controller properties before calling `pcierc_attach` (around lines 1464–1472). Its 32-vector local MSI demultiplexer is specific to BCM2711.
+- This suggests two separate questions, not one driver copy: (a) how RP1's MIP-backed interrupt controller should expose/translate the firmware FDT interrupt specifiers into GIC SPI handlers; and (b) how the PCIe endpoint's MSI-X table and APB source enables are programmed and coordinated with the RP1 child devices. The exact illumos framework contract for both must be traced before selecting a nexus shape.
+
+**Do not assume** that registering MIP as a standard `msi-controller` makes it equivalent to GIC ITS. Confirm the binding and semantics of the Pi 5 FDT node first. In particular, distinguish interrupt-controller `#interrupt-cells` semantics from PCI MSI-controller `#msi-cells` semantics and determine which consumer nodes reference the MIP phandle through `interrupt-parent` versus `msi-parent`.
+
+
 ## Licensing and provenance
 
 - Project Malum's `pcie_bcm2712.cpp` says its register facts were taken from Raspberry Pi Linux `rpi-6.12.y` GPL-2.0 sources while describing the implementation as independent. Treat register facts as research references; do not copy Linux implementation code into illumos.
