@@ -6,6 +6,7 @@ from scripts.mip_range_model import (
     MipConfigError,
     MipVectorAllocator,
     parse_ranges,
+    register_ranges_atomically,
 )
 
 
@@ -62,6 +63,40 @@ class RangeValidationTests(unittest.TestCase):
     def test_duplicate_parent_names_checked_for_overlap(self):
         with self.assertRaises(MipConfigError):
             parse_ranges([("gicv2", 128, 4, 8), ("gicv2", 128, 4, 8)])
+
+    def test_parent_registration_uses_shifted_spi_range(self):
+        ranges = parse_ranges([("gicv2", 247, 4, 8)], msi_offset=8)
+        registered = []
+        register_ranges_atomically(
+            ranges,
+            lambda *args: registered.append(args) or True,
+            lambda *args: True,
+            msi_offset=8,
+        )
+        self.assertEqual(registered, [("gicv2", 255, 8, 4)])
+
+    def test_registration_failure_rolls_back_prior_ranges_in_reverse(self):
+        ranges = parse_ranges([
+            ("gicv2", 128, 4, 4),
+            ("gicv2", 200, 4, 4),
+            ("gicv2", 300, 4, 4),
+        ])
+        registered = []
+        unregistered = []
+
+        def register(*args):
+            if args[1] == 300:
+                return False
+            registered.append(args)
+            return True
+
+        def unregister(*args):
+            unregistered.append(args)
+            return True
+
+        with self.assertRaises(MipConfigError):
+            register_ranges_atomically(ranges, register, unregister)
+        self.assertEqual(unregistered, list(reversed(registered)))
 
 
 class AllocationTests(unittest.TestCase):
