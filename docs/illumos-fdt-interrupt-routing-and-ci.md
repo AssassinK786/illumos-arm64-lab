@@ -226,3 +226,41 @@ However, the exact RP1-to-MIP-to-GIC topology and trigger semantics must be
 taken from the Pi 5 DTB and authoritative hardware documentation. Do not
 invent `interrupt-parent`, `msi-parent`, or `mbi-ranges` properties by
 analogy.
+
+## Follow-up: MSI controller routing is also present in ARMv8 DDI
+
+The same `usr/src/uts/armv8/os/ddi_impl.c` contains generic MSI routing,
+which narrows the remaining RP1 integration problem further.
+
+- `i_ddi_resolve_msi_parent()` resolves a simple `msi-parent` phandle,
+  requires the target to carry `msi-controller`, extracts the requesting
+  PCI function's Requester ID from its `reg` property, and uses that RID as
+  the DeviceID (identity mapping).
+- `i_ddi_resolve_msi_map()` parses four-cell `msi-map` tuples
+  (`rid_base, phandle, devid_base, length`), applies optional
+  `msi-map-mask`, resolves the MSI controller phandle, and computes the
+  mapped DeviceID.
+- `map_msi()` walks each bus hop. It checks `msi-map` first, then
+  `msi-parent`; otherwise it returns the parent so normal nexus
+  `bus_intr_op` recursion continues toward the controller.
+- The resolved controller hierarchy is attached before its DDI interrupt
+  operations are invoked.
+
+This is important for RP1 because PCI MSI-X delivery and the RP1 child
+interrupt domain need not be the same DDI operation. The generic DDI already
+has a mechanism to route a PCI device's MSI/MSI-X allocation to a controller
+using `msi-parent` or `msi-map`. A prospective RP1 implementation should
+first determine whether the BCM2712 PCIe2/RP1 FDT describes a valid MSI
+controller phandle/map compatible with these generic properties, or whether
+the MIP route requires a small platform-specific mapping extension.
+
+Do not set `msi-parent` to the GICv3 node merely because the final interrupt
+is a GIC SPI. The controller receiving the PCI MSI message must implement
+the actual doorbell semantics. If the PCI message targets the BCM2712 MIP
+aperture, the MIP endpoint/bridge is the relevant message receiver; the GIC
+SPI is the downstream interrupt destination.
+
+The generic MSI mapper's DeviceID comes from PCI RID (or translated
+`msi-map` DeviceID). This is distinct from the RP1 peripheral source index
+(0-60) used in its child interrupt specifier. Never reuse the RP1 source
+index as `ip_msi_devid`.
