@@ -2,7 +2,7 @@
 
 **Audit date:** 2026-12-20  
 **Project Malum revision inspected:** `Cam396/ProjectMalum@ab705123eec952e50c1456a601898561b1d868a3`  
-**illumos revision inspected:** `richlowe/illumos-gate`, branch `arm64-gate` (record the exact commit SHA from the local checkout before implementation)  
+**illumos revision inspected:** `richlowe/illumos-gate@c9338c9ea55734a97f204d82ba2ae5b1e5746501`, branch `arm64-gate`  
 **Purpose:** extract hardware and integration leads relevant to illumos ARM64 without importing XNU-specific code.
 
 ## Executive finding
