@@ -130,3 +130,79 @@ This audit is based on source and documentation at the recorded GitHub revisions
 - that any driver is ready to copy, compile, boot, or merge.
 
 Before writing kernel code, resolve the baseline and hardware/API evidence gaps above.
+
+
+## Cross-OS source audit: OpenBSD 7.8 and FreeBSD device-tree support
+
+**Inspected revisions:** OpenBSD `openbsd/src@921812c78a6efa25f3992a52aef321a8c6ca5df4`; FreeBSD `freebsd/freebsd-src@fee5be48a3f7450119f64247af8de34a4d5da3ee`.
+
+### OpenBSD: a concrete RP1 interrupt-controller implementation
+
+Files inspected:
+
+- `sys/arch/arm64/dev/rpone.c` (file revision/blob `c356ad8bccf644f02a483667b0f90df3b9b9bf18`)
+- `share/man/man4/man4.arm64/rpone.4` (blob `18f40e649ed3428218eceed5ff9f65d81de15d56`)
+- `sys/arch/arm64/conf/files.arm64` registers `rpone` as an FDT device attached to PCI.
+
+The manual explicitly describes `rpone` as the Raspberry Pi 5 RP1 peripheral controller and says it bridges PCI to the peripherals while mapping peripheral interrupts onto MSI-X. The implementation confirms that architecture:
+
+1. Match the RP1 PCI vendor/product ID.
+2. Map the RP1 peripheral BAR (BAR1 in the driver's naming).
+3. Ask the PCI layer for the available MSI-X vector count and map each vector to a PCI interrupt handle.
+4. Register an FDT interrupt controller for the RP1 PCI device's DT node.
+5. Publish a child bus-space tag that translates child peripheral offsets through the mapped BAR.
+6. For each child interrupt, use two cells: vector number and trigger type. Establish the corresponding PCI MSI-X interrupt.
+7. For level-triggered sources (type value 4 in this implementation), enable the RP1 IACK path and acknowledge after the child handler; for other types, clear IACK-enable before enabling the vector.
+
+The source defines 61 RP1 MSI-X vectors and register offsets around `0x108008`, with SET/CLR aliases at +`0x800` and +`0xc00`. These are implementation details from this OpenBSD revision, not yet cross-validated against an authoritative RP1 register manual.
+
+**Important portability observations:**
+
+- This is the most directly useful non-Linux implementation reference found so far for the RP1 child-bus and MSI-X interrupt bridge.
+- The OpenBSD abstraction is not an illumos DDI implementation. Its `interrupt_controller`, FDT registration, `pci_intr_*`, and `bus_space` APIs need conceptual mapping, not textual porting.
+- The source shown allocates and maps all MSI-X vectors before registering the interrupt controller. Error paths after allocation/mapping deserve a separate cleanup review; do not assume the short driver is a complete lifecycle template.
+- The shown child bus-space mapper checks that the child offset is below the BAR size, then maps `offset + BAR base`. A robust illumos adaptation must also reject a requested range whose end overflows or extends beyond the BAR, and must preserve the parent's bus-space attributes and ordering semantics.
+- The handler's level acknowledgement happens after invoking the child handler. Confirm this ordering and trigger-type encoding against the RP1 specification and actual interrupt behavior before adopting it.
+- The source and manual carry a permissive ISC-style license grant (use/copy/modify/distribute, with notice preservation). Preserve copyright and permission notices if code is reused; still review the complete file and target illumos contribution requirements.
+
+### FreeBSD: valuable Pi 5 FDT topology, but do not mistake DTS for a working driver
+
+Files inspected:
+
+- `sys/contrib/device-tree/src/arm64/broadcom/bcm2712.dtsi` (blob `761c59d90ffc95b16363526547858faa6bf128f4`)
+- `bcm2712-rpi-5-b-base.dtsi` (blob `b7a6bc34ae1ab45b622bc46c61930d3f40182182`)
+- `bcm2712-rpi-5-b.dts` (blob `0fc57e72632edca4686a859520a0dce7ff112f06`)
+- `rp1-common.dtsi` (blob `16f5359395835f7a145aad75094d525e10dcd2ca`)
+- `rp1-nexus.dtsi` (blob `0ef30d7f1c3521cced0548214c1bf8e4c6185af5`)
+- `sys/contrib/device-tree/Bindings/misc/pci1de4,1.yaml` (blob `17a8c19af8cc227db4647249f8fab144b0965af2`)
+- `sys/contrib/device-tree/Bindings/pci/brcm,stb-pcie.yaml`
+
+The Pi 5 DTS describes two BCM2712 PCIe controllers (`brcm,bcm2712-pcie`), enables `pcie1` and `pcie2`, and describes RP1 as PCI vendor/device compatible `pci1de4,1` behind PCIe2. The RP1 node is itself an interrupt controller with `#interrupt-cells = <2>`, not a generic GIC ITS node.
+
+The RP1 binding is particularly useful because it documents the 61 source indices and their names:
+
+- 0–2: GPIO banks; 3–5: audio/PWM; 6: Ethernet.
+- 7–13: I2C; 14–16: I2S; 17–18: SDIO; 19–24: SPI.
+- 25: UART0; 26–29: timers; 30–39: USB host and sub-interrupts.
+- 40: DMA; 41: PWM1; 42–46: UART1–UART5; 47–48: MIPI.
+- 49: video out; 50–51: PIO; 52: ADC FIFO; 53: PCIe out; 54–60: SPI6–8, processor misc, syscfg, default clocks, VBUS control.
+
+The binding states that the two interrupt cells are source number and flags, and lists active-high level or rising-edge trigger types. This gives a much better-grounded child interrupt namespace than relying only on a short driver excerpt.
+
+The RP1 child bus in `rp1-common.dtsi` is a `simple-bus` below the RP1 PCI function. It has a 4-MiB child aperture, a `dma-ranges` translation, RP1 clock controller, GPIO, Ethernet, I2C, CSI, and DWC3 USB nodes. The RP1 USB nodes use interrupt source indices 31 and 36 and edge-rising flags. The separate `rp1-nexus.dtsi` repeats the `pci1de4,1` node as an interrupt controller and includes the same child description.
+
+**Scope limitation:** these are FreeBSD's imported/contributed device-tree descriptions and bindings. The inspected searches found these Pi 5/RP1 descriptions, but did not establish a matching FreeBSD BCM2712 PCIe host-controller driver or RP1 MSI-X interrupt-controller driver. Therefore this is strong FDT/topology/binding evidence, not proof that FreeBSD has a functioning Pi 5 RP1 driver stack. A future audit should inspect the FreeBSD platform configuration and actual driver attach paths before making claims about runtime support.
+
+### Licensing implications for FreeBSD DTS
+
+The inspected BCM2712 and RP1 DTS/DTSI files declare SPDX `(GPL-2.0 OR MIT)`. That is an explicit dual-license expression: the MIT option is available, but only if the exact file's complete notice and provenance are retained and the selected MIT grant is honored. Do not infer that every file in the FreeBSD tree, every binding, or any corresponding Linux driver is MIT-licensed.
+
+The `pci1de4,1.yaml` binding declares `(GPL-2.0-only OR BSD-2-Clause)`, which offers a BSD-2-Clause alternative for that binding. The schema is useful as a source for the RP1 interrupt-cell contract; if copying its text, retain the selected license notice and attribution. Prefer independently expressing the facts in illumos-native documentation where practical.
+
+### Updated cross-OS conclusions
+
+1. **OpenBSD is the best direct driver-design reference** for RP1 peripheral BAR mapping, child-bus exposure, and MSI-X interrupt bridging. It is small enough to reason about, and its license is permissive, but its error cleanup and range validation need scrutiny before any adaptation.
+2. **FreeBSD is the strongest inspected source for Pi 5 DT topology and RP1 child interrupt numbering.** Its DTS and binding describe PCIe2 -> RP1 -> peripheral bus, DMA ranges, and the 61 interrupt source indices. This audit does not establish FreeBSD runtime driver support for the whole path.
+3. **Linux remains the hardware implementation/reference source**, especially for BCM2712 host-controller and MIP behavior, but GPL-only implementation code must not be copied into illumos.
+4. **illumos should implement its own DDI integration.** Treat the OpenBSD driver as an architectural reference, FreeBSD DTS/bindings as a device-tree contract reference, and the existing illumos GIC/PCI framework as the integration target.
+5. The next source-only investigation should trace the exact illumos DDI contract for FDT interrupt-controller registration and PCI MSI-X allocation, then compare it against OpenBSD's two-cell RP1 interrupt specifier. This can be done without the user's VM; actual boot and interrupt validation cannot.
