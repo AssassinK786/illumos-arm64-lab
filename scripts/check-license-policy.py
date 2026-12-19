@@ -17,7 +17,8 @@ SOURCE_SUFFIXES = {
     ".s", ".S", ".asm", ".rs", ".go", ".java", ".kt",
     ".py", ".sh", ".bash", ".zsh", ".rb", ".pl", ".php",
     ".js", ".jsx", ".ts", ".tsx", ".m", ".mm", ".swift",
-    ".zig", ".v", ".sv", ".vh", ".svh",
+    ".zig", ".v", ".sv", ".vh", ".svh", ".dts", ".dtsi",
+    ".yaml", ".yml", ".mk", ".ld",
 }
 SPDX_RE = re.compile(r"SPDX-License-Identifier:\s*([^\s*]+)", re.IGNORECASE)
 BLOCKED_RE = re.compile(r"\b(?:AGPL|LGPL|GPL)-\d+(?:\.\d+)?(?:-(?:only|or-later))?\b", re.IGNORECASE)
