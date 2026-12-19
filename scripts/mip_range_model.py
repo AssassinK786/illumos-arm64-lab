@@ -88,6 +88,42 @@ def parse_ranges(
     return tuple(result)
 
 
+def register_ranges_atomically(
+    ranges: tuple[MsiRange, ...],
+    register,
+    unregister,
+    *,
+    msi_offset: int = 0,
+) -> None:
+    """Register each shifted parent interval, rolling back in reverse on failure.
+
+    Callbacks accept (parent, base, count, trigger). A false return is failure.
+    This models the required transaction around the illumos GIC range registry.
+    """
+    _u32(msi_offset, "msi_offset")
+    completed: list[tuple[str, int, int, int]] = []
+    try:
+        for segment in ranges:
+            base = segment.intid_base + msi_offset
+            _u32(base, "registered parent INTID base")
+            if register(segment.parent, base, segment.count, segment.trigger) is False:
+                raise MipConfigError("parent range registration failed")
+            completed.append((segment.parent, base, segment.count, segment.trigger))
+    except Exception as original:
+        rollback_errors = []
+        for args in reversed(completed):
+            try:
+                if unregister(*args) is False:
+                    rollback_errors.append(args)
+            except Exception as rollback_error:
+                rollback_errors.append((args, str(rollback_error)))
+        if rollback_errors:
+            raise MipConfigError(
+                f"registration failed and rollback was incomplete: {rollback_errors}"
+            ) from original
+        raise
+
+
 class MipVectorAllocator:
     """Small deterministic allocator model for MSI blocks and MSI-X vectors."""
 
