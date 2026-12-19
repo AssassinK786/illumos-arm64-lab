@@ -19,11 +19,17 @@ Project Malum is a separate Apple-silicon/macOS-on-Raspberry-Pi research project
 3. Determine the BCM2712 PCIe and RP1 integration requirements, including interrupt routing (MIP versus GICv3/ITS), DMA/IOMMU assumptions, and device-tree bindings.
 4. Make small, reviewable changes with compile evidence and clearly stated hardware-validation status.
 
+## License
+
+Original project material is licensed under [Apache-2.0](LICENSE), unless a file or directory explicitly states otherwise. Third-party material retains its original license; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Apache-2.0 does not relicense upstream illumos, Linux, BSD, firmware, or device-tree material.
+
 ## Working rules
 
 - Preserve upstream history; keep experiments and integration patches separate from upstream source repositories.
-- Record source repository, branch, commit SHA, and license for every imported or adapted component.
-- Do not copy GPL-only Linux implementation code into CDDL-licensed illumos components. Check each file's actual license and provenance before reuse.
+- Record source repository, branch, commit SHA, SPDX identifier, and license for every imported or adapted component.
+- New or modified source files must declare an accurate SPDX license identifier. The automated policy blocks GPL, LGPL, and AGPL identifiers by default; exceptions require prior maintainer review.
+- Do not copy, translate, mechanically port, or adapt GPL-licensed Linux implementation code into a newly named Apache-2.0 or CDDL file. A filename change does not make a derivative work independent. See [CONTRIBUTING.md](CONTRIBUTING.md) for the porting rules.
+- Linux drivers may be studied as research references. Prefer independent implementations based on published hardware specifications and document the exact source revisions consulted.
 - Never claim a build or hardware test passed unless the command and result are recorded.
 - Preserve existing local patches and untracked user work. Do not reset, clean, or overwrite user data as a shortcut.
 - Tie hardware assumptions, device-tree properties, register definitions, and interrupt mappings to authoritative source evidence.
