@@ -206,3 +206,82 @@ The `pci1de4,1.yaml` binding declares `(GPL-2.0-only OR BSD-2-Clause)`, which of
 3. **Linux remains the hardware implementation/reference source**, especially for BCM2712 host-controller and MIP behavior, but GPL-only implementation code must not be copied into illumos.
 4. **illumos should implement its own DDI integration.** Treat the OpenBSD driver as an architectural reference, FreeBSD DTS/bindings as a device-tree contract reference, and the existing illumos GIC/PCI framework as the integration target.
 5. The next source-only investigation should trace the exact illumos DDI contract for FDT interrupt-controller registration and PCI MSI-X allocation, then compare it against OpenBSD's two-cell RP1 interrupt specifier. This can be done without the user's VM; actual boot and interrupt validation cannot.
+
+
+## illumos DDI interrupt-path analysis
+
+**Inspected revision:** `richlowe/illumos-gate@arm64-gate` (the same source branch used above). Relevant file blobs at inspection time:
+
+- `usr/src/uts/armv8/io/gicv3_its.c`: `5d1cf4b80a1b478a08212568a94624181f53ed43`
+- `usr/src/uts/common/os/ddi_intr.c`: `6ab8e9311e2cf584574daaad411859a936ee0f54`
+- `usr/src/uts/common/sys/ddi_intr.h`: `15c505dfc2eba603f1d661b69917fa8265d522d5`
+- `usr/src/uts/armv8/rpi4/io/bcm2711_pcie/bcm2711_pcie.c`: `381858ac817962bbd10c7c371831baef6b556685`
+
+### 1. What the existing ITS nexus actually owns
+
+The ITS driver is a bus-operations nexus whose `.bus_intr_op` points to `gicv3_its_intr_ops`. It explicitly does not enumerate children. Its operation switch handles the DDI lifecycle operations for MSI/MSI-X: ALLOC, FREE, ENABLE, DISABLE, target selection, priority, pending state, and supported capabilities.
+
+On ALLOC, the ITS implementation:
+
+- reads the PCI DeviceID from `hdlp->ih_private->ip_msi_devid`;
+- validates that DeviceID against the hardware Device Table width;
+- allocates LPIs from the parent GIC's LPI allocator;
+- allocates a DMA-backed ITT with the required alignment;
+- issues MAPD to bind the DeviceID to that ITT;
+- records one allocation state per PCI device.
+
+On ENABLE, it registers the interrupt handler, enables the LPI configuration, and programs the ITS translation before returning the MSI address/data through the interrupt handle. The comments deliberately install the handler before enabling hardware so a delivered interrupt cannot arrive without a registered handler.
+
+This is a useful model for illumos DDI lifecycle, not a reusable MIP implementation. ITS creates EventID-to-LPI mappings and targets redistributors. MIP uses an RP1 message aperture and delivers through GIC SPIs. MIP does not acquire ITS Device Tables, ITTs, command queues, or LPI allocations merely because both mechanisms serve MSI-family devices.
+
+### 2. What the generic DDI API expects
+
+The public `ddi_intr.h` exposes FIXED, MSI and MSIX as distinct interrupt types. `ddi_intr_alloc()` validates the requested type against the supported-type mask, asks for the supported interrupt count, tracks the device's current interrupt type/count, and dispatches an internal `DDI_INTROP_ALLOC` operation. It then obtains priority and capability information and creates the public handles.
+
+Practical consequences:
+
+- A controller that advertises MSI/MSI-X must implement the associated allocation, enable/disable, free and capability semantics coherently. Returning a supported-type bit is not sufficient.
+- The DDI API tracks the allocation as belonging to a device node (`dip`) and uses per-handle `ih_inum`, `ih_type`, `ih_vector`, private state and priority/capability fields. Any RP1 integration must define exactly which node owns each allocation and how a PCI requester ID / DeviceID is derived.
+- The ITS uses the PCI-specific private `ip_msi_devid`; a MIP-backed implementation cannot blindly reuse that field as an RP1 peripheral source number. They are different namespaces.
+- The framework's count and type accounting means partial allocation and rollback must match its expectations. The ITS returns the actual allocated count and has explicit cleanup for failed LPI/ITT setup. A MIP implementation needs similarly explicit resource accounting.
+
+### 3. BCM2711 is a useful example of nexus interposition, not the MIP design
+
+The existing BCM2711 PCIe driver's `bcm2711_pcie_intr_ops()` first delegates to `pcierc_intr_ops()`. It then interposes only on FIXED interrupts to mask/unmask its local INTx source registers. MSI/MSI-X behavior remains with the generic PCIe RC / interrupt framework.
+
+This establishes a useful illumos pattern: a platform PCIe nexus can wrap the generic PCIe interrupt operations and add controller-specific behavior without reimplementing every DDI operation. But the BCM2711 controller is a local fixed/INTx demultiplexer; its 32-vector MSI implementation and register semantics are not a template for BCM2712 MIP.
+
+### 4. The unresolved architectural split for RP1
+
+The evidence now supports treating the RP1 path as two layers:
+
+**Layer A — RP1 child peripheral interrupt controller.** RP1 children describe a two-cell interrupt specifier: source index and trigger flags (as documented by the FreeBSD binding and consumed by OpenBSD's `rpone`). A controller must translate that child interrupt into the correct RP1 MSI-X vector, configure the corresponding RP1 APB source/IACK behavior, and arrange for the resulting host interrupt to be serviced. This is the OpenBSD `rpone` role.
+
+**Layer B — host delivery of the MSI-X message.** The RP1 endpoint's MSI-X table sends messages through the BCM2712 MIP aperture; MIP raises a GIC SPI. That host-side SPI must be registered and dispatched through illumos's GIC/interrupt infrastructure. It is not an ITS LPI mapping.
+
+A third, adjacent responsibility is PCI nexus MSI-X resource management: discover/configure the RP1 endpoint's MSI-X capability/table and coordinate vector availability with the controller. Whether this should be implemented by an MIP-specific interrupt nexus, an RP1-specific PCI nexus wrapper, or a split controller arrangement depends on the exact DDI routing and FDT nexus model.
+
+### 5. What is not yet proven — and must not be assumed
+
+The inspected files establish the ITS's `bus_intr_op` pattern and the generic DDI allocation contract. They do **not** yet establish a complete illumos equivalent of OpenBSD's `fdt_intr_register()` / `interrupt_controller` registration model for arbitrary child interrupt-controller nodes. Nor do they establish that the current FDT configuration code creates an RP1 child nexus with the necessary interrupt-parent translation semantics.
+
+Before selecting the driver topology, inspect the ARMv8 FDT boot parsing, nexus child creation, interrupt specifier translation and GIC SPI registration path. In particular, answer:
+
+1. How does a child node's `interrupt-parent` phandle resolve to a controller driver in the current illumos ARM64 tree?
+2. Where are `#interrupt-cells` parsed and how are the cells passed to a nexus?
+3. Can an RP1 child bus be represented using existing `ranges` / `dma-ranges` and nexus conventions without a new FDT interrupt framework?
+4. How does the GIC driver allocate/register an SPI for a platform interrupt source, and how is the interrupt removed or held permanently?
+5. How does the PCI MSI-X layer route `DDI_INTROP_ALLOC` for the RP1 PCI function to a controller distinct from the GIC ITS?
+
+Until these are answered, do not create a speculative `rp1_mip` driver or add `msi-controller` properties by analogy. A MIP controller node's binding semantics must come from the actual firmware DT and hardware documentation, not from the ITS driver's property requirements.
+
+### Interim design recommendation
+
+The safest first implementation slice remains **read-only discovery**, not interrupt enablement:
+
+- enumerate and identify the RP1 PCI function behind PCIe2 without resetting the link;
+- read and report its BAR sizes, MSI-X capability/table location and interrupt-controller DT properties;
+- validate RP1 child-bus `ranges`, `dma-ranges`, interrupt-parent phandle, cell count and status;
+- do not program the MSI-X table, MIP aperture, RP1 APB interrupt enables, or GIC SPI until the ownership and DDI path are fully specified.
+
+This discovery slice can later support a separate design review and does not require claiming interrupt functionality.
