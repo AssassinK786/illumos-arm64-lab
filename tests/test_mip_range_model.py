@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for the host-side BCM2712 MIP range model."""
+import unittest
+
+from scripts.mip_range_model import (
+    MipConfigError,
+    MipVectorAllocator,
+    parse_ranges,
+)
+
+
+class RangeValidationTests(unittest.TestCase):
+    def test_pi5_mip0_mapping(self):
+        ranges = parse_ranges([("gicv2", 128, 4, 64)])
+        alloc = MipVectorAllocator(ranges)
+        self.assertEqual(alloc.translate(0).parent_intid, 128)
+        self.assertEqual(alloc.translate(63).parent_intid, 191)
+        self.assertEqual(alloc.translate(63).message_data, 63)
+
+    def test_pi5_mip1_offset_applies_to_parent_and_message(self):
+        ranges = parse_ranges([("gicv2", 247, 4, 8)], msi_offset=8)
+        alloc = MipVectorAllocator(ranges, msi_offset=8)
+        self.assertEqual(alloc.translate(0).parent_intid, 255)
+        self.assertEqual(alloc.translate(7).parent_intid, 262)
+        self.assertEqual(alloc.translate(0).message_data, 8)
+
+    def test_discontiguous_parent_ranges_keep_local_namespace_dense(self):
+        ranges = parse_ranges([
+            ("gicv2", 128, 4, 4),
+            ("gicv2", 200, 4, 4),
+        ])
+        alloc = MipVectorAllocator(ranges)
+        self.assertEqual(alloc.translate(3).parent_intid, 131)
+        self.assertEqual(alloc.translate(4).parent_intid, 200)
+        self.assertEqual(alloc.translate(4).message_data, 4)
+
+    def test_zero_count_rejected(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 128, 4, 0)])
+
+    def test_parent_range_overflow_rejected(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 0xFFFFFFFE, 4, 4)])
+
+    def test_offset_overflow_rejected(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 0xFFFFFFF0, 4, 32)], msi_offset=16)
+
+    def test_overlap_rejected_but_adjacent_allowed(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 128, 4, 8), ("gicv2", 135, 4, 4)])
+        self.assertEqual(len(parse_ranges([
+            ("gicv2", 128, 4, 8), ("gicv2", 136, 4, 4)
+        ])), 2)
+
+    def test_invalid_parent_and_trigger_rejected(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("", 128, 4, 1)])
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 128, 1, 1)])
+
+    def test_duplicate_parent_names_checked_for_overlap(self):
+        with self.assertRaises(MipConfigError):
+            parse_ranges([("gicv2", 128, 4, 8), ("gicv2", 128, 4, 8)])
+
+
+class AllocationTests(unittest.TestCase):
+    def test_msi_requires_power_of_two_and_alignment(self):
+        alloc = MipVectorAllocator(parse_ranges([("gicv2", 128, 4, 16)]))
+        self.assertEqual(alloc.allocate_msi(4), 0)
+        self.assertEqual(alloc.allocate_msi(2), 4)
+        with self.assertRaises(MipConfigError):
+            alloc.allocate_msi(3)
+
+    def test_msi_block_does_not_cross_discontiguous_parent_boundary(self):
+        alloc = MipVectorAllocator(parse_ranges([
+            ("gicv2", 128, 4, 2),
+            ("gicv2", 200, 4, 2),
+        ]))
+        with self.assertRaises(MipConfigError):
+            alloc.allocate_msi(4)
+
+    def test_msix_allocates_individual_vectors(self):
+        alloc = MipVectorAllocator(parse_ranges([
+            ("gicv2", 128, 4, 2),
+            ("gicv2", 200, 4, 2),
+        ]))
+        self.assertEqual([alloc.allocate_msix() for _ in range(4)], [0, 1, 2, 3])
+        with self.assertRaises(MipConfigError):
+            alloc.allocate_msix()
+
+    def test_free_requires_exact_live_allocation(self):
+        alloc = MipVectorAllocator(parse_ranges([("gicv2", 128, 4, 8)]))
+        start = alloc.allocate_msi(4)
+        alloc.free(start, 4)
+        with self.assertRaises(MipConfigError):
+            alloc.free(start, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
