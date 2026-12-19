@@ -172,3 +172,57 @@ artifact path is reproducible.
   FDT/DDI integration layer is required.
 - Audit the upstream bootstrap's Pi 4 boot-image path and identify the
   minimal, license-clean changes required for a Pi 5 image path.
+
+## Follow-up: generic ARMv8 FDT interrupt routing located
+
+A subsequent inspection located the missing generic mapping layer in
+`usr/src/uts/armv8/os/ddi_impl.c` (blob
+`b2524b79658ef47c281439ef282452702b63ef97`). This supersedes the earlier
+statement that the generic phandle-resolution path had not yet been found.
+
+The implementation provides a general fixed-interrupt mapping path:
+
+- `i_ddi_interrupt_domain()` follows `interrupt-parent` phandles, or walks
+  the device tree parent chain, until it finds a node with
+  `#interrupt-cells`. It deliberately does not treat a device's own
+  `#interrupt-cells` as the format for that device's own interrupt; those
+  cells describe the device's children.
+- `i_ddi_unitintr()` reads the device's `interrupts` entry, obtains the
+  parent interrupt-domain cell count, and stores the unit address plus
+  interrupt specifier in `unit_intr_t`.
+- `map_interrupt_parent()` follows the explicit `interrupt-parent` or
+  device-tree parent. An interrupt-controller node with no explicit parent
+  terminates that walk.
+- `map_interrupt_map()` handles nexus `interrupt-map` and
+  `interrupt-map-mask`, including parent address-cell and interrupt-cell
+  widths. The parent target is resolved from the phandle.
+- `map_interrupt()` first constructs the unit interrupt, then recursively
+  follows interrupt parents and interrupt maps. It attaches the resolved
+  interrupt-domain node hierarchy and dispatches the DDI operation there.
+- `i_ddi_intr_ops()` sends FIXED operations through this mapping path and
+  routes MSI/MSI-X separately through `map_msi()`.
+
+This is strong evidence that illumos already has generic FDT fixed-interrupt
+phandle and interrupt-map translation. It is not, by itself, proof that an
+RP1 controller driver can be loaded and used: the RP1 node still needs a
+driver/nexus that supplies the required `bus_intr_op` semantics, translates
+the two RP1 cells correctly, manages APB source/IACK state, and coordinates
+the MSI-X bridge. The GICv3 driver consumes the resulting `unit_intr_t` and
+expects its own binding's 3+ cells; it should not parse RP1's two-cell child
+specifier directly.
+
+The generic mapping path also means the earlier proposed blocker should be
+narrowed: the key remaining question is not whether `interrupt-parent`
+phandles can be followed at all, but how a non-root RP1 interrupt-controller
+node is bound to an illumos driver/nexus and how its upstream interrupt
+delivery is represented and managed.
+
+### Additional design implication
+
+The RP1 controller can be represented in the FDT hierarchy as a child
+interrupt domain with its own `#interrupt-cells = <2>`, while its parent
+interrupt route points to the BCM2712/GIC delivery domain as appropriate.
+However, the exact RP1-to-MIP-to-GIC topology and trigger semantics must be
+taken from the Pi 5 DTB and authoritative hardware documentation. Do not
+invent `interrupt-parent`, `msi-parent`, or `mbi-ranges` properties by
+analogy.
