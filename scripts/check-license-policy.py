@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 """Reject changed source files with missing SPDX IDs or GPL-family licenses.
 
