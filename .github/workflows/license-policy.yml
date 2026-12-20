@@ -24,6 +24,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Run MIP range model unit tests
+        run: python3 -m unittest discover -s tests -v
+
       - name: Check changed files
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
