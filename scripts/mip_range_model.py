@@ -3,6 +3,8 @@
 
 This is a design/test model, not an illumos driver and not copied from Linux.
 The pinned Pi 5 DTS currently describes one range per MIP instance.
+Tuple-order local indices below are a proposed multi-range contract, not behavior
+established by the pinned driver or firmware.
 """
 from __future__ import annotations
 
@@ -72,8 +74,6 @@ def parse_ranges(
             raise MipConfigError(f"tuple {index} parent INTID arithmetic overflows")
         if local + count > UINT32_MAX + 1:
             raise MipConfigError("local vector namespace overflows")
-        if local + msi_offset + count - 1 > UINT32_MAX:
-            raise MipConfigError("message-data arithmetic overflows")
         candidate = MsiRange(parent, base, count, local, trigger)
         for old in result:
             if old.parent == parent:
@@ -98,7 +98,8 @@ def register_ranges_atomically(
     """Register each shifted parent interval, rolling back in reverse on failure.
 
     Callbacks accept (parent, base, count, trigger). A false return is failure.
-    This models the required transaction around the illumos GIC range registry.
+    This models a proposed checked parent API. Existing illumos GICv2 callbacks
+    are void advisory range-registration operations and cannot report failure.
     """
     _u32(msi_offset, "msi_offset")
     completed: list[tuple[str, int, int, int]] = []
@@ -146,7 +147,7 @@ class MipVectorAllocator:
     def translate(self, local: int) -> Vector:
         segment = self._segment_for(local)
         parent_intid = segment.intid_base + (local - segment.local_start) + self.msi_offset
-        message_data = local + self.msi_offset
+        message_data = local
         _u32(parent_intid, "translated parent INTID")
         _u32(message_data, "message data")
         return Vector(local, message_data, segment.parent, parent_intid, segment.trigger)
