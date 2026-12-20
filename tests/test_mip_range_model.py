@@ -18,13 +18,13 @@ class RangeValidationTests(unittest.TestCase):
         self.assertEqual(alloc.translate(63).parent_intid, 191)
         self.assertEqual(alloc.translate(63).message_data, 63)
 
-    def test_pi5_mip1_offset_applies_to_parent_but_not_message(self):
+    def test_pi5_mip1_offset_applies_to_parent_and_message(self):
         ranges = parse_ranges([("gicv2", 247, 4, 8)], msi_offset=8)
         alloc = MipVectorAllocator(ranges, msi_offset=8)
         self.assertEqual(alloc.translate(0).parent_intid, 255)
         self.assertEqual(alloc.translate(7).parent_intid, 262)
-        self.assertEqual(alloc.translate(0).message_data, 0)
-        self.assertEqual(alloc.translate(7).message_data, 7)
+        self.assertEqual(alloc.translate(0).message_data, 8)
+        self.assertEqual(alloc.translate(7).message_data, 15)
 
     def test_discontiguous_parent_ranges_keep_local_namespace_dense(self):
         ranges = parse_ranges([
