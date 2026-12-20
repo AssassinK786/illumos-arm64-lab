@@ -74,6 +74,8 @@ def parse_ranges(
             raise MipConfigError(f"tuple {index} parent INTID arithmetic overflows")
         if local + count > UINT32_MAX + 1:
             raise MipConfigError("local vector namespace overflows")
+        if local + msi_offset + count - 1 > UINT32_MAX:
+            raise MipConfigError("message-data arithmetic overflows")
         candidate = MsiRange(parent, base, count, local, trigger)
         for old in result:
             if old.parent == parent:
@@ -147,7 +149,7 @@ class MipVectorAllocator:
     def translate(self, local: int) -> Vector:
         segment = self._segment_for(local)
         parent_intid = segment.intid_base + (local - segment.local_start) + self.msi_offset
-        message_data = local
+        message_data = local + self.msi_offset
         _u32(parent_intid, "translated parent INTID")
         _u32(message_data, "message data")
         return Vector(local, message_data, segment.parent, parent_intid, segment.trigger)
