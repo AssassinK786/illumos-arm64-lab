@@ -154,3 +154,46 @@ This note summarizes behavior observed in the two pinned illumos snapshots. No u
 ## Follow-up status — 2026-12-30
 
 The generic ARM64 PCI/FDT route and the upstream Pi 5 DTS topology are now source-traced. The source-described RP1 path is PCIe2 → MIP0 → GICv2, not PCIe1 → MIP1. The remaining proof is the live FDT actually passed to illumos and the resulting illumos device-tree/nexus representation, plus the RP1 endpoint's enumerated BDF/RID and BAR assignments. No kernel code should be written until those are evidenced.
+
+## Follow-up source audit — RP1 child interrupt nexus and BAR1
+
+Pinned reference remains raspberrypi/linux@81aa0c6139463dd22ed1c9b1c7a70016fc2412b1.
+
+### RP1's two-cell interrupt contract
+
+The pinned `rp1.dtsi` declares the RP1 child bus as an interrupt controller with `#interrupt-cells = <2>` and `interrupt-parent = <&rp1>`. Its peripheral nodes encode each interrupt as `<RP1 source, trigger type>`; examples use level-high for UART and I2C sources. This is not a GIC interrupt specifier and must not be passed directly to the GICv2 parent.
+
+The RP1 PCI driver:
+- Creates a linear interrupt domain of 61 entries (`RP1_INT_END = 61`).
+- Allocates exactly 61 MSI-X vectors from the RP1 PCI function; it rejects a short allocation.
+- Uses `irq_domain_xlate_twocell()` to decode the two-cell child specifier, then maps the source index to a PCI MSI-X vector with `pci_irq_vector()`.
+- Installs a chained handler on each PCI MSI-X vector. The handler masks the hardware IRQ number to six bits, dispatches the matching RP1 domain mapping, and issues IACK after level-triggered sources.
+- Supports level-high and rising-edge trigger modes. Level mode enables IACK; edge mode clears IACK enable.
+- Enables/disables each RP1 source through the RP1 MSI-X configuration registers, separately from PCI MSI-X vector masking.
+
+This establishes a two-stage contract: RP1 source specifier → RP1 child interrupt nexus/domain → PCI MSI-X vector → PCIe2 MIP0 message → GICv2 SPI. A future illumos implementation needs an RP1 child nexus/interrupt translation layer in addition to the MIP PCI MSI controller. The 61 source IDs are not 61 GIC SPIs directly allocated by the RP1 child node.
+
+### RP1 BAR1 register aperture
+
+The driver maps PCI BAR1 and accesses the MSI-X configuration bank at:
+- APBS base: `0x108000`
+- SET bank: `0x800`
+- CLR bank: `0xc00`
+- Per-vector configuration offset: `0x8 + 4 * vector`
+
+For the highest implemented source index 60, the highest accessed register starts at `0x108cf8` (four bytes wide), so BAR1 must cover at least the half-open range `[0, 0x108cfc)`; a conservative minimum resource length is `0x108d00`. The source driver currently checks only that BAR1 length is greater than `0x10000` before mapping it. This is a source-review hazard: that threshold does not itself prove the later APBS/MSI-X offsets fit. Confirm actual BAR1 size from live PCI enumeration and check the resource bound before using these offsets in illumos. This is a static source observation, not a claim of observed hardware failure.
+
+### FDT/nexus representation status
+
+The illumos ARM64 branch source already has generic `msi-parent` / `msi-map` resolution in `ddi_impl.c`, and PCIe root-complex MSI operations route to the resolved controller's `bus_intr_op`. The current evidence does not yet establish a generic illumos child-interrupt-domain facility equivalent to Linux's `irq_domain_add_linear()` and two-cell `.xlate` callback for the RP1 node. Nor does it establish that the live boot FDT retains the RP1 node, its two-cell properties, or the same phandle relationships. Treat child nexus creation and live FDT parsing as open integration gates; do not infer them from Linux's runtime overlay behavior.
+
+### Integration model requirements
+
+A useful host-side integration model must preserve all four distinct namespaces:
+1. RP1 child source ID: 0–60, with trigger type in the second cell.
+2. RP1 MSI-X vector: allocated PCI vector corresponding to the source ID.
+3. MIP0 message data: 0–63 (the current RP1 driver allocates 61 vectors).
+4. GICv2 parent SPI number: 128–191; architected INTID is SPI + 32.
+
+The model should reject child source IDs outside 0–60, preserve level/edge behavior, and make clear that vector identity/ordering follows the PCI MSI-X allocation contract rather than assuming a direct GIC SPI number. Tests should cover all 61 source IDs, invalid IDs 61–63, source trigger decoding, vector allocation failure/partial cleanup, and BAR1 aperture bounds. The upstream driver requires exactly 61 MSI-X vectors and unwinds on insufficient allocation; an illumos implementation should not silently expose a partially populated child interrupt domain.
+
