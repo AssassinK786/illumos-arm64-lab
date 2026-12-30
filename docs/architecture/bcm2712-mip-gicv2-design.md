@@ -344,3 +344,53 @@ The available `platmod.c` evidence that calls `prom_fdt_get_clock_by_index()` an
 ### 5. Updated conclusion and next gate
 
 The kernel FDT path is now partially traced: `xboot_info.bi_fdt` → `bop_init()` / `bop_relocate()` → `prom_init()`; `/chosen` properties are separately copied into boot properties. The complete FDT-to-devinfo construction and property-preservation path remains open. Do not infer that the full device tree is imported merely because `/chosen` boot properties are imported. Next inspect the implementation of `prom_init()`, the FDT PROM operations, and the devinfo population path, then validate the Pi 5 live FDT.
+
+
+## Follow-up source audit — FDT PROM emulation and node/property identity
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+Source files:
+- `usr/src/uts/armv8/promif/prom_emul_fdt.c`, blob `a6cd773963c2d49f8e7765789f71e193585d89d6`
+- `usr/src/uts/armv8/dboot/dboot_conf_fdt.c`, blob `eb177fa2b72aec3f988f40984b4ceb03c1fe6a95`
+- `usr/src/uts/armv8/Makefile.files`, blob `9e4b55fff5e604a002b0407ffe37276b8db9e766`
+
+### 1. FDT PROM backend identified
+
+The ARMv8 build lists `prom_emul_fdt.o` in `CORE_OBJS_FDT`. Its source is under `usr/src/uts/armv8/promif/prom_emul_fdt.c`, not the initially guessed `armv8/os` directory.
+
+`promif_init(pgmname, cookie)` resets the static FDT pointer and retains the cookie only if `fdt_check_header()` succeeds. `prom_get_fdtp()` returns that retained pointer. This closes the previously open `prom_init()` implementation question at the platform backend boundary: the PROM FDT implementation receives the cookie and uses it as the backing tree.
+
+### 2. PROM node identity is phandle-based
+
+The FDT PROM emulation represents a `pnode_t` as the FDT node's `phandle`:
+- `promif_finddevice()` resolves a path with `fdt_path_offset()`, then calls `get_phandle()`.
+- `promif_childnode()` and `promif_nextnode()` traverse FDT subnodes and return their phandles.
+- Parent lookup resolves the node by phandle and returns the parent's phandle.
+- `get_phandle()` uses `VERIFY` to require a present, exactly four-byte `phandle` property.
+
+This creates a concrete live-FDT integration requirement: every node reached by the PROM traversal APIs must have a valid `phandle` property. The generic Devicetree specification does not require every node to carry a phandle. Therefore inspect the actual Pi 5 FDT and determine whether the tree passed to illumos has phandles on all nodes traversed by the PROM layer. Do not assume that labels in source DTS guarantee phandles on unreferenced nodes in the compiled DTB. This is a compatibility risk to verify, not a confirmed Pi 5 failure.
+
+### 3. Property values are exposed as raw FDT bytes
+
+`promif_getproplen()` reports the FDT property byte length. `promif_getprop()` copies the property's bytes directly from the FDT into the caller's buffer; it does not generically convert 32-bit cells to host endianness. Consumers interpreting numeric cells must perform the appropriate endian conversion. The PROM layer synthesizes `name` and `unit-address` pseudo-properties from node names when those properties are absent.
+
+This is relevant to RP1: `interrupt-parent`, `#interrupt-cells`, `interrupts`, `msi-parent`, and `reg` can be read from the backing FDT as raw properties, but their exact representation and later DDI conversion still need verification.
+
+### 4. Tree walking is explicit and recursive
+
+`prom_fdt_walk()` recursively walks from `promif_rootnode()` using `promif_childnode()` and `promif_nextnode()`. The traversal is based on phandle lookup for each node. This establishes a generic FDT-backed PROM tree walk, but does not by itself prove that every node is automatically materialized as a `dev_info_t` node. The consumer(s) of `prom_fdt_walk()` and the `e_ddi_nodeid_to_dip()` population path still need to be traced.
+
+### 5. Early dboot FDT parsing is not general devinfo construction
+
+`usr/src/uts/armv8/dboot/dboot_conf_fdt.c` obtains and validates `bi->bi_fdt`, then parses specific CPU/topology/PSCI-related properties for early CPU configuration. The inspected path is targeted parsing, not a general-purpose import of all device nodes into DDI. This reinforces the distinction between early boot's direct FDT reads, PROM emulation, and later devinfo construction.
+
+### 6. Revised FDT integration gates
+
+1. Inspect the exact Pi 5 DTB passed to the kernel and enumerate nodes missing `phandle`; check whether any are reachable through PROM traversal.
+2. Trace all callers of `prom_fdt_walk()` and the code that maps PROM node IDs to `dev_info_t` nodes.
+3. Verify that raw FDT property bytes are converted to the expected DDI property types and cell endianness without truncation.
+4. Confirm that the RP1 node and its two-cell interrupt specifiers, MIP0 controller, PCIe2 `msi-parent`, and all referenced phandles are available through the final kernel PROM/devinfo path.
+5. Only then finalize the RP1 nexus attachment and child interrupt translation design.
+
+The kernel FDT path is now substantially narrowed: `xboot_info.bi_fdt` → `bop_init()/bop_relocate()` → `prom_init()/promif_init()` → FDT-backed PROM node/property operations. The remaining gap is not whether a FDT-backed PROM interface exists; it is how its nodes are materialized/associated with DDI devinfo and whether the live Pi 5 blob satisfies the phandle assumptions.
