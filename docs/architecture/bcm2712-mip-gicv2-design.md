@@ -34,9 +34,45 @@ In [gicv2m.c](https://github.com/richlowe/illumos-gate/blob/611e85c569ef83fa5c83
 - Detach always fails in this snapshot, so successful detach does not call unregister.
 - Partial MSI-X allocation returns a partial success with recorded count; if later generic DDI setup fails, common DDI FREE releases those vectors. If the initial allocation fails, temporary state is freed. Smaller MSI fallback is freed when strict DDI allocation rejects it.
 
-## PCI/FDT routing boundary
+## ARM64 PCI/FDT MSI routing — traced on branch tip
 
-This review establishes GICv2m behavior after operations reach that nexus. It has not retrieved the ARM64 Unix/PCI routing implementation that selects the MSI nexus for a PCI child or translates requester IDs. No claim is made here about support for `msi-parent`, `msi-map`, bridge/RID derivation, or a BCM2712 MIP binding. Those exact branch call sites remain a required follow-up.
+The earlier statement that the ARM64 MSI routing implementation had not been retrieved is superseded by this trace. The current `richlowe/illumos-gate:arm64-gate` tip is `611e85c569ef83fa5c835346804e363dbb21178a` (2026-12-29). Relevant source blobs at that revision:
+
+- `usr/src/uts/armv8/os/ddi_impl.c`: blob `e94031bf3cbe5c279fd194b008cd17a8fd10dad6`.
+- `usr/src/uts/aarch64/io/pci/pci_common.c`: blob `9b2947e275791d9879971ba6a12a2968d2884c77`.
+- `usr/src/uts/aarch64/io/pciex/pcierc/pcierc.c`: blob `325b71366cbb0960bf02545a205878e41c813cf2`.
+
+### Supported-types discovery
+
+- `pcierc_intr_ops()` delegates to `pci_common_intr_ops()` (`pcierc.c:787-794`).
+- `pci_intr_supported_types()` in `pci_common.c:242-350` checks the endpoint's PCI MSI/MSI-X capability structures, asks the platform path for capabilities, then calls `i_ddi_msi_supported_types()` when the endpoint advertises MSI or MSI-X. The final result is the intersection of device capabilities and platform/controller support.
+- The separate `i_ddi_msi_supported_types()` helper is necessary because SUPPORTED_TYPES starts with `ih_type == DDI_INTR_TYPE_UNKNOWN`; it calls `map_msi()` directly, then dispatches SUPPORTED_TYPES to the resolved MSI controller.
+- A controller therefore needs a reachable device-tree node with `msi-controller` and a functioning `bus_intr_op` implementation returning MSI/MSI-X support.
+
+### MSI controller selection and requester ID
+
+In `ddi_impl.c`:
+
+- `map_msi()` (around line 1468) checks the current node for `msi-map` first, then `msi-parent`. If neither exists, it holds and returns the parent node, allowing `i_ddi_intr_ops()` to walk one nexus hop at a time. A resolved controller is attached through `i_ddi_attach_node_hierarchy()`.
+- `i_ddi_resolve_msi_parent()` (around line 1293) treats `msi-parent` as one phandle to an MSI controller and uses the PCI Requester ID as DeviceID (identity mapping).
+- `i_ddi_resolve_msi_map()` (around line 1359) parses four-cell tuples `<rid_base phandle devid_base length>`; optional `msi-map-mask` defaults to `0xffff`. It matches the masked requester ID, resolves the phandle, verifies `msi-controller`, and computes `DeviceID = devid_base + (masked_rid - rid_base)`.
+- `i_ddi_get_msi_rid()` (around line 1204) walks ancestors for `illumos,rid-derivation`. For a conventional bridge it derives the RID from the bridge BDF; for a PCIe-to-PCI secondary bridge it derives devfn 0 from the start of `bus-range`; otherwise it derives the RID from the endpoint's `reg` property. This is relevant if the RP1 endpoint sits behind a bridge that aliases requester IDs.
+
+### Typed allocation and delivery path
+
+- For MSI/MSI-X operations, `i_ddi_intr_ops()` calls `map_msi()` on each hop and passes the operation to the selected controller's `bus_intr_op` via `process_intr_ops()`. The controller therefore receives ALLOC, FREE, ENABLE, DISABLE and related operations with the original requesting device (`rdip`).
+- `pci_intr_alloc_msi()` and `pci_intr_alloc_msix()` hand allocation to the controller through this route. `pci_intr_free()` routes FREE back to the controller and tears down PCI configuration/MSI-X state on the last free.
+- `pci_intr_enable_msi()` and `pci_intr_enable_msix()` enable the controller first so it can populate `ip_msi_addr` and `ip_msi_data`, then program the PCI MSI capability/table. If PCI programming or MSI enable-mode setup fails, the path disables the controller and unwinds PCI programming. This ordering must be preserved by a MIP implementation.
+
+### What this proves — and what it does not
+
+The ARM64 branch has generic routing support for both `msi-parent` and `msi-map`, including bridge-aware requester-ID derivation. The previous issue comments saying these call sites had not been retrieved are stale and should be superseded by this evidence.
+
+This does **not** prove that the Raspberry Pi 5 firmware/FDT actually supplies the required property at the correct node, that its phandle resolves to a future MIP driver, or that the RP1 requester ID and MIP DeviceID binding are correct. Those are board-specific integration checks. It also does not establish that the existing GICv2 range list provides exclusive SPI ownership.
+
+### Source-review hazards to test before relying on the generic mapping
+
+The current `msi-map` loop validates tuple-array length and controller phandles, but the inspected implementation computes `rid_base + length` and `devid_base + offset` in 32-bit arithmetic without an explicit overflow check. It also selects the first matching tuple and does not visibly reject overlapping tuples. Treat these as generic parser-hardening review items, not as proof of an exploitable defect. The bridge `bus-range` path also assumes a non-empty, valid bus number before shifting it into a RID. A MIP integration test should cover malformed/overflowing mappings and bridge-derived RIDs independently of hardware.
 
 ## BCM2712 MIP mapping inputs
 
@@ -67,9 +103,14 @@ Reviewed files on PR #5 head `b6fc14cfdd5fedb6f4b7aa7df1cdc940fcc814560c607117ad
 3. Determine cross-provider SPI ownership. Current GICv2 registration does not check it.
 4. Decide whether the parent interface needs atomic batch registration and rollback, or whether another ownership mechanism is safe.
 5. Preserve DDI MSI contiguous/aligned power-of-two behavior and MSI-X independent-vector behavior; unwind partial state.
-6. Trace exact ARM64 PCI/FDT routing call sites at the pinned branch commit before proposing an implementation boundary.
-7. Add model tests for any accepted mapping or allocator contract. Keep model/source checks separate from kernel build and board validation.
+6. Validate the actual Pi 5 FDT placement and contents of `msi-parent`/`msi-map`, resolve the RP1 requester ID (including bridge aliases), and confirm the MIP controller phandle is attachable.
+7. Add host-side tests for requester-ID and `msi-map` tuple parsing, including overflow, overlapping tuples, masks, phandle failure, and bridge derivation. Keep model/source checks separate from kernel build and board validation.
 
 ## Provenance
 
 This note summarizes behavior observed in the two pinned illumos snapshots. No upstream kernel code is reproduced; links point to source. MIP mapping values are project-provided inputs and are not hardware-validated here.
+
+
+## Follow-up status — 2026-12-30
+
+The ARM64 PCI/FDT route is no longer an unknown subsystem: the source path is present and traced above. The next implementation gate is now narrower and board-specific: inspect the Pi 5 DTB as actually passed to illumos, determine where the RP1 endpoint sits in the enumerated nexus tree, establish its effective RID after any bridge aliasing, and verify that the relevant node's `msi-map` or `msi-parent` resolves to the proposed MIP nexus. No kernel code should be written until those values and the MIP binding are evidenced.
