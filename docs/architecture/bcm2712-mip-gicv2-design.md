@@ -197,3 +197,50 @@ A useful host-side integration model must preserve all four distinct namespaces:
 
 The model should reject child source IDs outside 0–60, preserve level/edge behavior, and make clear that vector identity/ordering follows the PCI MSI-X allocation contract rather than assuming a direct GIC SPI number. Tests should cover all 61 source IDs, invalid IDs 61–63, source trigger decoding, vector allocation failure/partial cleanup, and BAR1 aperture bounds. The upstream driver requires exactly 61 MSI-X vectors and unwinds on insufficient allocation; an illumos implementation should not silently expose a partially populated child interrupt domain.
 
+## Follow-up source audit — EFI FDT handoff, MSI routing, and BAR mapping
+
+Reference illumos source revision: `richlowe/illumos-gate:arm64-gate`. The following source observations are pinned to the current branch snapshot; they do not prove the exact boot behavior of a Pi 5 until the resulting kernel/bootloader pair is exercised.
+
+### 1. EFI loader FDT handoff
+
+In `usr/src/boot/efi/loader/arch/arm64/exec.c`:
+- The loader requires either ACPI 2.0 or an FDT table.
+- If ACPI 2.0 is present, it deliberately presents ACPI only; when both ACPI and FDT exist, it warns that only ACPI will be presented.
+- If ACPI is absent, it obtains the FDT pointer through `efi_get_fdtp()`, stores that pointer in module metadata `MODINFOMD_DTBP`, then calls `bi_load()`.
+- After `bi_load()`, it flushes the data cache over the FDT buffer using `fdtutil_fdt_size()`. The source comment calls this a writable FDT copy passed to the kernel via bootinfo.
+
+Important boundary: this file proves the loader-side pointer acquisition and metadata registration, but does not alone prove which kernel entry code consumes `MODINFOMD_DTBP`, whether every platform uses the FDT path rather than ACPI, or the exact post-firmware FDT contents. Those remain explicit verification items. The Pi 5 boot path must establish that ACPI is absent/ignored as expected and that the RP1/PCIe/MIP nodes and phandles survive into the kernel-visible tree.
+
+### 2. MSI parent resolution and routing
+
+In `usr/src/uts/armv8/os/ddi_impl.c`:
+- `i_ddi_resolve_msi_parent()` reads a single `msi-parent` phandle, resolves it to a device node, requires the target to have `msi-controller`, and uses the requesting PCI device's RID as the MSI DeviceID (identity mapping).
+- `i_ddi_resolve_msi_map()` parses four-cell tuples `<rid_base phandle devid_base length>`, applies optional `msi-map-mask` (default `0xffff`), resolves the selected controller, and calculates the translated DeviceID.
+- `map_msi()` checks `msi-map` before `msi-parent`; absent either, it walks to the parent nexus. It attaches the resolved MSI controller hierarchy before returning it.
+- `i_ddi_intr_ops()` routes MSI/MSI-X operations through `map_msi()` and `process_intr_ops()`. Fixed interrupts use the separate `map_interrupt()` path.
+
+For the pinned Pi 5 topology, the expected MIP0 resolution point is the PCIe2 root-complex node carrying `msi-parent = <&mip0>`. This is a conditional mapping conclusion: it depends on the live FDT retaining that property and the PCI RID extraction matching the controller's expected DeviceID semantics.
+
+Hardening item: the current `msi-map` loop tests `masked_rid < rid_base + length` using 32-bit values and does not visibly reject overlapping tuples. Before relying on this generic parser for a production MIP integration, add overflow-safe range checks and deterministic overlap/duplicate handling, or document why the platform input makes those cases impossible. Do not silently treat this source observation as a demonstrated exploitable defect.
+
+### 3. PCI BAR mapping boundary
+
+In `usr/src/uts/aarch64/io/pciex/pcierc/pcierc.c`, `pcierc_bus_map()` is the root-complex bus mapping entry point. In the PCI common code, the MSI-X setup path separately initializes and tears down the MSI-X table state (`pci_msix_init()` / `pci_msix_fini()`); the RP1 function driver still needs its own BAR1 mapping for RP1 APBS MSI-X source configuration registers.
+
+Therefore the RP1 BAR1 aperture must be validated against the PCI resource length after PCI resource assignment and before register access. A successful generic PCI BAR mapping does not establish that the RP1-specific APBS offsets are within the assigned resource. The source-side minimum remains `0x108d00` bytes for the highest accessed vector-60 register, subject to checking the exact register access width and actual live BAR size.
+
+### 4. Child nexus and FDT status
+
+The generic illumos interrupt implementation has a fixed-interrupt `interrupt-parent` / `interrupt-map` route and a separate MSI `msi-parent` / `msi-map` route. The inspected code does not demonstrate a Linux-style dynamically created child interrupt domain with an RP1-specific two-cell `.xlate` equivalent. This does not prove that no implementation path can be built using existing nexus interfaces; it means the design must explicitly specify how RP1 source IDs and trigger cells become illumos interrupt handles and how those handles reach the corresponding PCI MSI-X vector.
+
+### 5. Revised verification gates
+
+Before kernel implementation:
+- Trace the kernel-side consumer of `MODINFOMD_DTBP` and the exact ARM64 bootinfo-to-devinfo construction path.
+- Capture/dump the live Pi 5 FDT and verify PCIe2 `msi-parent`, MIP0 controller properties, RP1 node, `#interrupt-cells = <2>`, and phandle consistency.
+- Trace `pcierc_bus_map()` and PCI resource assignment to establish how BAR1 length and register offsets are validated.
+- Specify an illumos RP1 child nexus interface, including source-ID bounds, trigger translation, MSI-X vector allocation, masking, IACK, and teardown.
+- Add model tests for malformed FDT tuples, RID overflow/overlap, BAR bounds, and rollback after partial child-domain setup.
+
+No MIP or RP1 kernel driver implementation is justified until these gates are resolved.
+
