@@ -437,3 +437,14 @@ The remaining task is to identify the `devimap` insertion/registration path and 
 - RP1 child interrupt implementation remains blocked on proving the devinfo population path and the availability/representation of RP1's two-cell interrupt properties, in addition to implementing dynamic MSI-X vector allocation and source control.
 
 No driver implementation or hardware-readiness claim follows from this source audit.
+
+## Follow-up source audit — persistent devimap entry creation
+
+Further inspection of `usr/src/uts/common/os/devcfg.c` (blob `2621995ceaf7f40c7bf1f1a60f430c4f4a8c288e`) narrows the previous open question.
+
+- `i_ddi_alloc_node()` allocates a devinfo node. For a persistent PROM node, it records the supplied `nodeid`, marks the node class as `DDI_NC_PROM`, and sets `DDI_PERSISTENT`. It also reserves a `devi_nodeid` map element.
+- `i_ddi_add_devimap()` is the map producer: for a persistent dip it stores `ddi_get_nodeid(dip)` and the dip pointer in the persistent-node map under `dno_lock`.
+- `e_ddi_nodeid_to_dip()` is the corresponding lookup. It does not create missing entries.
+- This is a devinfo-node lifecycle/map-registration mechanism, not evidence that `prom_fdt_walk()` automatically creates a dip for each FDT node. The supplied node ID and the caller that creates each persistent dip still determine which firmware nodes become represented.
+
+This narrows the implementation question from “where is the map populated?” to “which boot-time/platform code calls `i_ddi_alloc_node()` for FDT-backed nodes, with what node IDs, and when does it call `i_ddi_add_devimap()`?” The full FDT-to-devinfo population path remains open until those callers are traced. The source evidence does not justify assuming every RP1/PCIe/MIP node is represented in DDI.
