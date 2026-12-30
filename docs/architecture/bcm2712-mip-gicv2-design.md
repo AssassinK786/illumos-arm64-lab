@@ -394,3 +394,46 @@ This is relevant to RP1: `interrupt-parent`, `#interrupt-cells`, `interrupts`, `
 5. Only then finalize the RP1 nexus attachment and child interrupt translation design.
 
 The kernel FDT path is now substantially narrowed: `xboot_info.bi_fdt` → `bop_init()/bop_relocate()` → `prom_init()/promif_init()` → FDT-backed PROM node/property operations. The remaining gap is not whether a FDT-backed PROM interface exists; it is how its nodes are materialized/associated with DDI devinfo and whether the live Pi 5 blob satisfies the phandle assumptions.
+
+
+## Follow-up source audit — PROM traversal versus persistent devinfo mapping
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+Source files inspected:
+- `usr/src/uts/armv8/promif/prom_emul_fdt.c`, blob `a6cd773963c2d49f8e7765789f71e193585d89d6`
+- `usr/src/uts/common/os/devcfg.c`, blob `2621995ceaf7f40c7bf1f1a60f430c4f4a8c288e`
+- `usr/src/uts/armv8/os/platmod.c`, blob `82445c82c72d3cf896590c9dd4c7512fa9034296`
+
+### 1. Recursive PROM walk has a stricter phandle requirement than individual lookups
+
+The exact `prom_fdt_walk()` implementation calls `promif_walk_dev(promif_rootnode(), ...)`. The recursive helper invokes the callback for the current node, obtains its first child with `promif_childnode()`, recursively visits it, and advances siblings with `promif_nextnode()`. Both child and sibling operations call `get_phandle()` on the returned FDT node.
+
+Therefore a complete successful walk requires valid four-byte `phandle` properties not merely on nodes referenced by other properties, but on the root and every node traversed as a child or sibling. `get_phandle()` uses kernel `VERIFY` assertions for presence and exact length; it is not a graceful skip for a phandle-less node. This makes the live-DTB phandle audit a hard compatibility gate. It remains unverified whether the actual Pi 5 DTB passed to illumos satisfies it.
+
+### 2. PROM walk and devinfo association are separate mechanisms
+
+The inspected PROM backend's `prom_fdt_walk()` only invokes a supplied callback over PROM node IDs. It does not itself allocate or attach `dev_info_t` objects, nor does it call `e_ddi_nodeid_to_dip()`.
+
+In `usr/src/uts/common/os/devcfg.c`, `e_ddi_nodeid_to_dip()` searches the persistent-node map (`devimap->dno_head`) for an existing `nodeid`, holds the associated dip, and returns it. The lookup routine is not a constructor: if no mapping already exists, it returns NULL. The inspected excerpt therefore establishes the lookup contract, not the producer that populates this map.
+
+### 3. Existing ARM64 platform code depends on the association already existing
+
+`usr/src/uts/armv8/os/platmod.c` uses `prom_fdt_get_clock_by_index()` or `prom_fdt_get_clock_by_name()` to resolve a clock phandle, then calls `e_ddi_nodeid_to_dip()` for the returned node. If no persistent devinfo mapping exists, the clock lookup fails. If the mapped dip is a fixed-clock node, the code reads its `clock-frequency` through DDI property APIs.
+
+This is concrete evidence that ARM64 platform code expects PROM/FDT phandle IDs to be associated with devinfo nodes. It still does not identify the map-population path or prove that every FDT node becomes a dip.
+
+### 4. Search boundary and unresolved producer
+
+The inspected source file contains the recursive walk definition but no internal caller. Repository code search for `prom_fdt_walk` and `e_ddi_nodeid_to_dip` did not return branch-specific matches; that search indexes the repository default branch, not the `arm64-gate` branch. Accordingly, absence of a caller in search results is not proof that no caller exists.
+
+The remaining task is to identify the `devimap` insertion/registration path and its boot-time caller on `arm64-gate`, then determine whether it walks the FDT, imports nodes from another firmware interface, or relies on a platform-specific population sequence. Until that producer is located, do not claim a complete FDT-to-devinfo pipeline.
+
+### 5. Integration consequences for RP1/MIP
+
+- A phandle-less node anywhere in the recursive PROM walk can trip a `VERIFY`; validate the complete live Pi 5 tree, including root.
+- A successful PROM traversal alone does not guarantee a corresponding `dev_info_t`.
+- Generic DDI MSI and fixed-interrupt parsing can only consume the properties that are actually present on the relevant devinfo nodes.
+- RP1 child interrupt implementation remains blocked on proving the devinfo population path and the availability/representation of RP1's two-cell interrupt properties, in addition to implementing dynamic MSI-X vector allocation and source control.
+
+No driver implementation or hardware-readiness claim follows from this source audit.
