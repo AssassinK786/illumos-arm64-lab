@@ -14,17 +14,26 @@ class RangeValidationTests(unittest.TestCase):
     def test_pi5_mip0_mapping(self):
         ranges = parse_ranges([("gicv2", 128, 4, 64)])
         alloc = MipVectorAllocator(ranges)
-        self.assertEqual(alloc.translate(0).parent_intid, 128)
-        self.assertEqual(alloc.translate(63).parent_intid, 191)
-        self.assertEqual(alloc.translate(63).message_data, 63)
+        first = alloc.translate(0)
+        last = alloc.translate(63)
+        self.assertEqual(first.parent_spi, 128)
+        self.assertEqual(first.parent_spi + 32, 160)  # GICv2 architected INTID
+        self.assertEqual(last.parent_spi, 191)
+        self.assertEqual(last.parent_spi + 32, 223)
+        self.assertEqual(first.message_data, 0)
+        self.assertEqual(last.message_data, 63)
 
     def test_pi5_mip1_offset_applies_to_parent_and_message(self):
         ranges = parse_ranges([("gicv2", 247, 4, 8)], msi_offset=8)
         alloc = MipVectorAllocator(ranges, msi_offset=8)
-        self.assertEqual(alloc.translate(0).parent_intid, 255)
-        self.assertEqual(alloc.translate(7).parent_intid, 262)
-        self.assertEqual(alloc.translate(0).message_data, 8)
-        self.assertEqual(alloc.translate(7).message_data, 15)
+        first = alloc.translate(0)
+        last = alloc.translate(7)
+        self.assertEqual(first.parent_spi, 255)
+        self.assertEqual(first.parent_spi + 32, 287)  # GICv2 architected INTID
+        self.assertEqual(last.parent_spi, 262)
+        self.assertEqual(last.parent_spi + 32, 294)
+        self.assertEqual(first.message_data, 8)
+        self.assertEqual(last.message_data, 15)
 
     def test_discontiguous_parent_ranges_keep_local_namespace_dense(self):
         ranges = parse_ranges([
@@ -32,8 +41,8 @@ class RangeValidationTests(unittest.TestCase):
             ("gicv2", 200, 4, 4),
         ])
         alloc = MipVectorAllocator(ranges)
-        self.assertEqual(alloc.translate(3).parent_intid, 131)
-        self.assertEqual(alloc.translate(4).parent_intid, 200)
+        self.assertEqual(alloc.translate(3).parent_spi, 131)
+        self.assertEqual(alloc.translate(4).parent_spi, 200)
         self.assertEqual(alloc.translate(4).message_data, 4)
 
     def test_zero_count_rejected(self):
