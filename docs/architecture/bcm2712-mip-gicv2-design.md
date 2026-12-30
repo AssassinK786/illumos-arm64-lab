@@ -255,3 +255,56 @@ The ARM64 `pcierc_bus_map()` implementation in `usr/src/uts/aarch64/io/pciex/pci
 
 This means the root-complex mapping layer has a real bounds check for the specific requested offset/length. It does not automatically protect a driver that maps the entire BAR and later performs unchecked pointer arithmetic. An RP1 nexus/driver should either request a mapping span that covers the APBS register bank and let `pcierc_bus_map()` validate it, or explicitly validate the mapped resource length before touching `0x108000 + 0xc00 + MSIX_CFG(60)`. Do not treat the Linux driver's `> 0x10000` check as a suitable illumos validation rule.
 
+
+
+## Follow-up source audit — fixed interrupt translation and RP1 child-domain boundary
+
+Reference source: `richlowe/illumos-gate:arm64-gate`. Source files and blob revisions inspected:
+- `usr/src/uts/armv8/os/ddi_impl.c` — `e94031bf3cbe5c279fd194b008cd17a8fd10dad6`
+- `usr/src/uts/armv8/os/startup.c` — `cfe727a208ffc0918e65fbb4aff9d6fcf4dda8f8`
+- `usr/src/uts/armv8/os/platmod.c` — `82445c82c72d3cf896590c9dd4c7512fa9034296`
+- `usr/src/uts/aarch64/io/pciex/pcierc/pcierc.c` — `325b71366cbb0960bf02545a205878e41c813cf2`
+
+### 1. Existing generic fixed-interrupt mapping
+
+The earlier statement that generic illumos interrupt-map support was not demonstrated is now superseded. `ddi_impl.c` contains a generic fixed-interrupt mapping path:
+- `i_ddi_interrupt_domain()` resolves the interrupt domain using the device's `interrupt-parent` first, then walks parent nodes and their `interrupt-parent` properties until it finds `#interrupt-cells`.
+- `i_ddi_get_interrupt()` obtains the interrupt specifier width from that resolved domain and copies the selected specifier into the interrupt handle.
+- `map_interrupt()` initializes the child unit-interrupt descriptor on the first pass, follows `interrupt-parent`, and on recursive passes applies `interrupt-map` at intervening nexus nodes.
+- `map_interrupt_map()` reads `interrupt-map`, applies an optional mask, compares the child unit-address/interrupt tuple, then replaces the descriptor with the mapped parent address/interrupt cells and continues toward the controller.
+
+The implementation is not restricted to a one-cell child specifier: the descriptor width is obtained from `#interrupt-cells`. Therefore two-cell syntax is representable in the generic fixed-interrupt path, subject to the correctness and completeness of the devinfo properties and mapping table.
+
+### 2. Why this does not by itself implement RP1 MSI-X
+
+RP1's Linux binding is not merely a static fixed-interrupt map. Its child interrupt controller translates a source ID plus trigger type into an allocated PCI MSI-X vector, then performs source enable/disable and level-source IACK operations in RP1 registers. The illumos `interrupt-map` path performs table-based fixed-interrupt translation; it does not allocate a PCI MSI-X vector or implement RP1 source masking/IACK semantics.
+
+Consequently, generic `interrupt-map` support is useful evidence for the FDT/fixed-interrupt plumbing, but it does not remove the need for an RP1 child nexus/controller implementation (or an equivalent explicit interface) that owns source-ID validation, trigger decoding, vector association, source enable/disable, IACK, and teardown. Keep the RP1 source namespace separate from PCI MSI-X vector and MIP message-data namespaces.
+
+### 3. Parser and malformed-table concerns
+
+The inspected `map_interrupt_map()` implementation:
+- Requires `interrupt-map` and expects `#interrupt-cells` in DEBUG builds.
+- Accepts an absent `interrupt-map-mask` as an all-zero mask, following its stated convention.
+- Computes each row stride from the child descriptor width, parent `#address-cells`, and parent `#interrupt-cells`.
+- Resolves the parent phandle and compares the masked child tuple.
+
+The loop shown does not visibly perform a complete preflight validation of every row's remaining cell count before reading parent fields or advancing by the derived stride. The mask length is guarded with `VERIFY`, not a recoverable malformed-FDT error path. Treat malformed-table robustness as a source-review item for tests and hardening; this is not evidence of a demonstrated runtime exploit. Any RP1 implementation should validate property lengths, phandles, cell counts, source IDs, and trigger values before publishing an interrupt domain.
+
+### 4. Kernel-side FDT handoff remains unproven
+
+The EFI loader audit established that the loader stores the FDT pointer in `MODINFOMD_DTBP` when using the FDT path. The follow-up inspection of ARM64 `startup.c` and `machdep.c` did not find a direct `MODINFOMD_DTBP` consumer in those files. ARM64 `startup.c` uses bootops for early system configuration, while `platmod.c` later calls `prom_fdt_get_clock_by_index()` and resolves returned phandles through `e_ddi_nodeid_to_dip()`; this proves the platform code expects a populated devinfo/FDT-backed node model, but not how the kernel constructs it from the loader metadata.
+
+Repository code search did not return a branch-specific result for `MODINFOMD_DTBP` or `prom_fdt`, so no claim is made that the metadata is ignored or consumed. The next source task is to identify the exact boot entry/bootops implementation and FDT-to-devinfo population code on `arm64-gate`, then trace the metadata pointer through that path. This remains a hard integration gate.
+
+### 5. PCI resource and RP1 mapping contract
+
+The root-complex `pcierc_bus_map()` path validates a specific mapping request against the PCI resource size, including offset/length and overflow checks. That check is only as strong as the requested mapping span. The RP1 driver must request a BAR1 mapping that covers the full APBS/MSI-X source configuration aperture or separately validate the assigned BAR resource length before computing register addresses. The required minimum span remains `0x108d00` bytes based on the vector-60 register extent calculated above.
+
+### 6. Updated engineering conclusion
+
+- Generic fixed-interrupt mapping supports variable `#interrupt-cells` and table-based `interrupt-map` translation.
+- That path is not an MSI-X allocator and cannot alone implement RP1's dynamic child-source-to-vector mapping or source-level control.
+- An RP1 child nexus/controller remains required unless a demonstrably equivalent existing interface is found.
+- The loader-to-kernel FDT metadata consumer and devinfo population path are still unresolved.
+- Do not begin kernel MIP/RP1 implementation until the live Pi 5 FDT path and RP1 child-domain contract are both established.
