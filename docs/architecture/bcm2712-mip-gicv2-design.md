@@ -74,22 +74,62 @@ This does **not** prove that the Raspberry Pi 5 firmware/FDT actually supplies t
 
 The current `msi-map` loop validates tuple-array length and controller phandles, but the inspected implementation computes `rid_base + length` and `devid_base + offset` in 32-bit arithmetic without an explicit overflow check. It also selects the first matching tuple and does not visibly reject overlapping tuples. Treat these as generic parser-hardening review items, not as proof of an exploitable defect. The bridge `bus-range` path also assumes a non-empty, valid bus number before shifting it into a RID. A MIP integration test should cover malformed/overflowing mappings and bridge-derived RIDs independently of hardware.
 
-## BCM2712 MIP mapping inputs
+## Pi 5 DTS and MIP topology — source trace completed
 
-The project-provided corrected examples are:
+Pinned Raspberry Pi Linux source revision: raspberrypi/linux@81aa0c6139463dd22ed1c9b1c7a70016fc2412b1. Relevant source blobs:
 
-| MIP local index | MSI message data | Parent GIC SPI |
-|---:|---:|---:|
-| 0 | 8 | 255 |
-| 7 | 15 | 262 |
+- arch/arm64/boot/dts/broadcom/bcm2712.dtsi: f27f999f89bc0a617854da3fe1b4d01fc5cbe1ed.
+- arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts: 14527eef9bee7437ea92f96ec5050b8d09d93b97.
+- arch/arm64/boot/dts/broadcom/rp1.dtsi: d07573cb7dc07a92fb00672c2d831191c8744439.
+- drivers/irqchip/irq-bcm2712-mip.c: e1634aac32ccae62ca0dce5f81072484ea8d97f8.
+- drivers/misc/rp1/rp1_pci.c: 847feb2cbb681280d00aa4d2450d92693a7df7dd.
 
-This differs from GICv2m, where message data is the SPI number. MIP needs its own allocator and explicit local-index-to-parent-SPI mapping. Treating it as v2m or assuming the GIC parent list reserves SPIs is unsupported.
+### Root-complex and controller association
+
+The generic BCM2712 DTS defines three PCIe root complexes and two MIP controllers. For the Raspberry Pi 5 Model B board file:
+
+- PCIe2 is enabled (status = "okay") and is the RP1 link.
+- rp1_target: &pcie2 and the included rp1.dtsi place the RP1 child bus under PCIe2.
+- PCIe2 declares msi-controller and msi-parent = <&mip0>.
+- MIP0 is the MSI message receiver for PCIe2/RP1. It is not the GIC itself.
+- The RP1 child node declares interrupt-controller, #interrupt-cells = <2>, and interrupt-parent = <&rp1>. This is the downstream RP1 peripheral interrupt namespace, not the PCI MSI controller.
+
+Therefore the board-source route is PCIe2/RP1 endpoint → PCIe2's msi-parent → MIP0 → GICv2 parent SPI range. The msi-parent property is on the PCIe2 root-complex node, not on each RP1 peripheral child. This is the exact placement the illumos per-hop map_msi() walk must reach.
+
+### MIP0 versus MIP1 — do not mix their ranges
+
+The BCM2712 DTS gives these separate configurations:
+
+| Controller | PCIe association | GIC SPI base | msi-offset | Count | Message data | Parent GIC SPI numbers |
+|---|---|---:|---:|---:|---|---|
+| MIP0 | PCIe2 / RP1 | 128 | 0 | 64 | 0–63 | 128–191 |
+| MIP1 | PCIe1 | 247 | 8 | 8 | 8–15 | 255–262 |
+
+The Linux MIP driver computes hwirq = bitmap_index + msi_offset, uses hwirq as the MSI message data, and forms the parent GIC interrupt specifier from msi_base + hwirq. Thus the offset applies to both message data and the parent GIC SPI number.
+
+**Terminology correction:** the values 128–191 and 255–262 above are the GIC SPI numbers in the firmware interrupt specifier. They are not architected GIC INTIDs. For a GICv2 SPI, the architected INTID is SPI number + 32: MIP0 corresponds to INTIDs 160–223; MIP1 to INTIDs 287–294. The earlier model field name parent_intid was therefore misleading and has been renamed to parent_spi.
+
+The previous project examples index 0 → message data 8 / parent SPI 255 and index 7 → message data 15 / parent SPI 262 describe **MIP1**, not the RP1 route. RP1 is on PCIe2 and selects **MIP0**. For the Pi 5 RP1 path, local index 0 maps to message data 0 and parent SPI 128 (architected INTID 160); local index 63 maps to message data 63 and parent SPI 191 (architected INTID 223).
+
+### Register and DMA aperture facts in the DTS
+
+MIP0 has a register window at 0x1000130000 (size 0xc0) and an MSI message aperture at 0xfffffff000 (size 0x1000). PCIe2's dma-ranges includes the 4-KiB mapping for that MIP0 aperture. MIP1 is at 0x1000131000 and has its own 4-KiB message aperture mapping in PCIe1's dma-ranges. These are source-described mappings; they are not proof that an illumos bootloader preserves the same live FDT or that the corresponding physical resources are safely mapped by illumos.
+
+### RP1's second interrupt layer
+
+The Linux RP1 PCI driver allocates exactly 61 MSI-X vectors, creates an interrupt domain for the RP1 node, translates each two-cell RP1 source specifier to an MSI-X vector, and controls RP1 IACK/enable state for level and edge sources. This is distinct from MIP0's job of receiving PCI MSI writes and delivering GIC SPIs. An illumos implementation likely needs both layers represented in its nexus/interrupt architecture; adding only a MIP bus_intr_op controller does not automatically provide the RP1 child-bus interrupt-controller translation.
+
+The Linux sources are behavior/topology references only. No Linux implementation code is imported into illumos.
+
+### Live-DTB limitation
+
+This trace is against the pinned upstream Raspberry Pi DTS sources, not a DTB dumped from the user's Pi 5 or from the illumos boot handoff. Firmware overlays, EEPROM/bootloader version, board revision, and boot configuration can change the effective tree. The next hardware-side gate remains capturing the exact FDT passed to illumos and checking the resolved phandles, enabled status, PCIe enumeration path, RP1 BDF/RID, and BAR assignments.
 
 ## Static review of PR #5 model
 
 Reviewed files on PR #5 head `b6fc14cfdd5fedb6f4b7aa7df1cdc940fcc814560c607117ad7c0fefa65a7052`:
 
-- `scripts/mip_range_model.py` separates local message-data index from parent INTID and applies `msi_offset` to both. Its examples align with the project-provided index 0 and 7 mappings.
+- `scripts/mip_range_model.py` separates local message-data index from parent GIC SPI number and applies `msi_offset` to both. Field names now distinguish the GIC SPI number from the architected GIC INTID (SPI + 32).
 - `parse_ranges()` checks unsigned 32-bit values, zero counts, edge-rising trigger, local/message arithmetic, parent arithmetic, and overlap for ranges with the same parent name.
 - `allocate_msi()` requires positive power-of-two count, alignment, and a single segment. `allocate_msix()` assigns independently. `free()` requires an exact live allocation.
 - `register_ranges_atomically()` models checked callbacks and reverse rollback. Its docstring correctly states that current GICv2 void callbacks cannot implement this contract.
@@ -103,7 +143,7 @@ Reviewed files on PR #5 head `b6fc14cfdd5fedb6f4b7aa7df1cdc940fcc814560c607117ad
 3. Determine cross-provider SPI ownership. Current GICv2 registration does not check it.
 4. Decide whether the parent interface needs atomic batch registration and rollback, or whether another ownership mechanism is safe.
 5. Preserve DDI MSI contiguous/aligned power-of-two behavior and MSI-X independent-vector behavior; unwind partial state.
-6. Validate the actual Pi 5 FDT placement and contents of `msi-parent`/`msi-map`, resolve the RP1 requester ID (including bridge aliases), and confirm the MIP controller phandle is attachable.
+6. Capture the live Pi 5 FDT passed to illumos and verify the source-traced PCIe2 → MIP0 → GICv2 route, RP1 BDF/RID, phandle resolution, BARs, and enabled status.
 7. Add host-side tests for requester-ID and `msi-map` tuple parsing, including overflow, overlapping tuples, masks, phandle failure, and bridge derivation. Keep model/source checks separate from kernel build and board validation.
 
 ## Provenance
@@ -113,4 +153,4 @@ This note summarizes behavior observed in the two pinned illumos snapshots. No u
 
 ## Follow-up status — 2026-12-30
 
-The ARM64 PCI/FDT route is no longer an unknown subsystem: the source path is present and traced above. The next implementation gate is now narrower and board-specific: inspect the Pi 5 DTB as actually passed to illumos, determine where the RP1 endpoint sits in the enumerated nexus tree, establish its effective RID after any bridge aliasing, and verify that the relevant node's `msi-map` or `msi-parent` resolves to the proposed MIP nexus. No kernel code should be written until those values and the MIP binding are evidenced.
+The generic ARM64 PCI/FDT route and the upstream Pi 5 DTS topology are now source-traced. The source-described RP1 path is PCIe2 → MIP0 → GICv2, not PCIe1 → MIP1. The remaining proof is the live FDT actually passed to illumos and the resulting illumos device-tree/nexus representation, plus the RP1 endpoint's enumerated BDF/RID and BAR assignments. No kernel code should be written until those are evidenced.
