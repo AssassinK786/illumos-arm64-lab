@@ -23,7 +23,7 @@ class MipConfigError(ValueError):
 @dataclass(frozen=True)
 class MsiRange:
     parent: str
-    intid_base: int
+    gic_spi_base: int
     count: int
     local_start: int
     trigger: int = IRQ_TYPE_EDGE_RISING
@@ -34,7 +34,7 @@ class Vector:
     local_index: int
     message_data: int
     parent: str
-    parent_intid: int
+    parent_spi: int
     trigger: int
 
 
@@ -71,7 +71,7 @@ def parse_ranges(
             raise MipConfigError(f"tuple {index} must use edge-rising trigger")
         # The MIP implementation and GIC fwspec use 32-bit cells.
         if base + msi_offset + count - 1 > UINT32_MAX:
-            raise MipConfigError(f"tuple {index} parent INTID arithmetic overflows")
+            raise MipConfigError(f"tuple {index} parent GIC SPI arithmetic overflows")
         if local + count > UINT32_MAX + 1:
             raise MipConfigError("local vector namespace overflows")
         if local + msi_offset + count - 1 > UINT32_MAX:
@@ -79,7 +79,7 @@ def parse_ranges(
         candidate = MsiRange(parent, base, count, local, trigger)
         for old in result:
             if old.parent == parent:
-                a0, a1 = old.intid_base, old.intid_base + old.count
+                a0, a1 = old.gic_spi_base, old.gic_spi_base + old.count
                 b0, b1 = base, base + count
                 if max(a0, b0) < min(a1, b1):
                     raise MipConfigError("overlapping parent interrupt ranges")
@@ -107,8 +107,8 @@ def register_ranges_atomically(
     completed: list[tuple[str, int, int, int]] = []
     try:
         for segment in ranges:
-            base = segment.intid_base + msi_offset
-            _u32(base, "registered parent INTID base")
+            base = segment.gic_spi_base + msi_offset
+            _u32(base, "registered parent GIC SPI base")
             if register(segment.parent, base, segment.count, segment.trigger) is False:
                 raise MipConfigError("parent range registration failed")
             completed.append((segment.parent, base, segment.count, segment.trigger))
@@ -148,11 +148,11 @@ class MipVectorAllocator:
 
     def translate(self, local: int) -> Vector:
         segment = self._segment_for(local)
-        parent_intid = segment.intid_base + (local - segment.local_start) + self.msi_offset
+        parent_spi = segment.gic_spi_base + (local - segment.local_start) + self.msi_offset
         message_data = local + self.msi_offset
-        _u32(parent_intid, "translated parent INTID")
+        _u32(parent_spi, "translated parent GIC SPI")
         _u32(message_data, "message data")
-        return Vector(local, message_data, segment.parent, parent_intid, segment.trigger)
+        return Vector(local, message_data, segment.parent, parent_spi, segment.trigger)
 
     def _reserve(self, start: int, count: int) -> int:
         if any(self._used[start:start + count]):
