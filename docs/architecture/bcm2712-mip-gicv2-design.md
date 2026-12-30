@@ -244,3 +244,14 @@ Before kernel implementation:
 
 No MIP or RP1 kernel driver implementation is justified until these gates are resolved.
 
+### 6. PCIe root-complex BAR mapping checks (expanded trace)
+
+The ARM64 `pcierc_bus_map()` implementation in `usr/src/uts/aarch64/io/pciex/pcierc/pcierc.c`:
+- Resolves a `DDI_MT_RNUMBER` request from the child's `reg` property and validates that the requested register number exists.
+- Obtains the PCI register specification through `pci_common_get_reg_prop()`.
+- Derives the resource length from the 64-bit PCI size fields.
+- Rejects requests where `offset >= resource_length`, `len > resource_length`, or `offset + len` exceeds the resource (including overflow detection).
+- Converts the PCI register specification to a generic `regspec`, applies the parent range translation, and calls `ddi_map()`.
+
+This means the root-complex mapping layer has a real bounds check for the specific requested offset/length. It does not automatically protect a driver that maps the entire BAR and later performs unchecked pointer arithmetic. An RP1 nexus/driver should either request a mapping span that covers the APBS register bank and let `pcierc_bus_map()` validate it, or explicitly validate the mapped resource length before touching `0x108000 + 0xc00 + MSIX_CFG(60)`. Do not treat the Linux driver's `> 0x10000` check as a suitable illumos validation rule.
+
