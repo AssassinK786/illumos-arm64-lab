@@ -448,3 +448,46 @@ Further inspection of `usr/src/uts/common/os/devcfg.c` (blob `2621995ceaf7f40c7b
 - This is a devinfo-node lifecycle/map-registration mechanism, not evidence that `prom_fdt_walk()` automatically creates a dip for each FDT node. The supplied node ID and the caller that creates each persistent dip still determine which firmware nodes become represented.
 
 This narrows the implementation question from “where is the map populated?” to “which boot-time/platform code calls `i_ddi_alloc_node()` for FDT-backed nodes, with what node IDs, and when does it call `i_ddi_add_devimap()`?” The full FDT-to-devinfo population path remains open until those callers are traced. The source evidence does not justify assuming every RP1/PCIe/MIP node is represented in DDI.
+
+## Follow-up source audit — persistent-node allocation and registration lifecycle
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+Source: `usr/src/uts/common/os/devcfg.c`, blob `2621995ceaf7f40c7bf1f1a60f430c4f4a8c288e`.
+
+### 1. Persistent PROM node IDs are supplied by the caller
+
+`i_ddi_alloc_node()` does not discover an FDT node or derive a phandle from an FDT offset. The caller supplies `nodeid`. For ordinary node IDs (the default case), the function calls `impl_ddi_take_nodeid(nodeid)`, stores that exact ID as `devi_nodeid`, classifies the dip as `DDI_NC_PROM`, and marks it persistent. The special SID and pseudo-node IDs take separate allocation paths.
+
+This is an important constraint: an FDT-backed dip only gets the desired PROM identity if its creator explicitly passes the corresponding FDT PROM node ID.
+
+### 2. The map entry is added when the dip is linked
+
+`i_ddi_add_devimap()` inserts the dip's current `ddi_get_nodeid()` into the persistent-node map. The inspected `link_node()` path invokes it after the dip is linked into its parent's devinfo child list. Thus allocation/reservation and map publication are separate lifecycle stages.
+
+### 3. Generic allocation APIs do not establish FDT enumeration
+
+The inspected common DDI entry points include:
+- `ddi_add_child()`, which calls `i_ddi_alloc_node()` with the node ID supplied by its caller, then configures the node.
+- `ndi_devi_alloc()` and `ndi_devi_alloc_sleep()`, which likewise pass the caller-supplied node ID to `i_ddi_alloc_node()`.
+
+These APIs provide generic node allocation. Their existence does not show that the ARM64 boot sequence enumerates the complete FDT or creates a dip for each FDT node. The exact platform caller(s) and their node-ID source remain to be located.
+
+### 4. Property storage is not automatically populated by node allocation
+
+The inspected `i_ddi_alloc_node()` duplicates an optional `sys_prop` list when one is supplied. It does not, in the shown allocation path, enumerate the backing FDT node's properties. The generic DDI property lookup APIs are used by ARM64 platform code (for example, `platmod.c` reads `compatible` and `clock-frequency`), but the exact bridge that makes FDT properties visible on each dip is not yet established.
+
+Do not infer that a valid PROM node ID alone guarantees that `msi-parent`, `interrupt-parent`, `#interrupt-cells`, or `reg` are available through DDI property lookup.
+
+### 5. Updated integration gate
+
+The source trace now establishes the lifecycle contract:
+caller-supplied PROM node ID → `i_ddi_alloc_node()` reserves/stores the ID → dip is linked → `i_ddi_add_devimap()` publishes the mapping → `e_ddi_nodeid_to_dip()` can resolve it.
+
+Still unproven:
+- Which ARM64 boot/platform caller supplies FDT phandles to these APIs.
+- Whether all relevant FDT nodes are instantiated as persistent dips.
+- Whether the properties needed by PCIe/MIP/RP1 are imported or served through a PROM-backed DDI property path.
+- Whether `prom_fdt_walk()` is called by any relevant boot-time path on this branch.
+
+These gaps must be resolved before claiming that generic MSI or fixed-interrupt DDI code can consume the Pi 5 RP1/MIP properties.
