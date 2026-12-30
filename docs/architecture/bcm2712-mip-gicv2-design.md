@@ -308,3 +308,39 @@ The root-complex `pcierc_bus_map()` path validates a specific mapping request ag
 - An RP1 child nexus/controller remains required unless a demonstrably equivalent existing interface is found.
 - The loader-to-kernel FDT metadata consumer and devinfo population path are still unresolved.
 - Do not begin kernel MIP/RP1 implementation until the live Pi 5 FDT path and RP1 child-domain contract are both established.
+
+
+## Follow-up source audit — ARM64 kernel FDT ingestion and early boot properties
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+### 1. Loader-to-kernel FDT handoff now traced one layer further
+
+The loader-side `MODINFOMD_DTBP` metadata is not the only relevant kernel path. ARM64 kernel startup receives an `xboot_info` structure with a `bi_fdt` field. In `usr/src/uts/armv8/os/fakebop.c` (blob `42b3c6ab6693e9dbafb6bfad9bf84e43dc8d4253`):
+- `bop_init(struct xboot_info *xbp)` stores `xbp` in the global `xbootp`, then calls `prom_init("kernel", (void *)xbp->bi_fdt)`.
+- `bop_relocate()` checks the FDT header, obtains `fdt_totalsize()`, allocates a kernel virtual buffer, copies/opens the blob with `fdt_open_into()`, and calls `prom_init("kernel", vaddr)`.
+- Thus the kernel has an explicit FDT pointer path through `xboot_info.bi_fdt`; the source evidence does not support treating `MODINFOMD_DTBP` itself as the final kernel consumer. The remaining link is the loader/boot-services code that populates `xboot_info.bi_fdt` from the module metadata.
+
+### 2. Early FDT property import is limited
+
+In the same file, `build_firmware_properties_fdt()` iterates properties only under the FDT `/chosen` node and imports them into the early boot-property store. This is not a recursive import of all device-tree nodes. `build_firmware_properties()` invokes this helper when `bi_fdt` is nonzero and the FDT header validates.
+
+This distinction matters: copying `/chosen` properties into bootops is not the same operation as constructing the complete devinfo tree. It does not prove that RP1, PCIe2, MIP0, `interrupt-parent`, `#interrupt-cells`, or `msi-parent` are present as devinfo properties.
+
+### 3. Relocation behavior
+
+The relocation path uses `fdt_open_into()` with extra page-sized capacity and then calls `prom_init()` on the relocated kernel-virtual FDT. The code panics if the FDT header is invalid or relocation fails. The relocation source comment says the FDT should not need further editing, but allocates extra space. This establishes the early FDT relocation operation; it does not alone establish later devinfo-node creation or lifetime/ownership after `prom_init()`.
+
+### 4. What remains unproven
+
+The following links still need source-level proof:
+- Exact loader/boot-services code that fills `xboot_info.bi_fdt` from the EFI loader's FDT module metadata.
+- Implementation of `prom_init()` and the FDT-backed PROM node/property interface.
+- The code that creates `dev_info_t` nodes from FDT nodes and preserves numeric properties/phandles.
+- Whether the live Pi 5 boot path selects FDT rather than ACPI and retains the required RP1/MIP properties.
+
+The available `platmod.c` evidence that calls `prom_fdt_get_clock_by_index()` and resolves the returned node through `e_ddi_nodeid_to_dip()` confirms later use of FDT-associated node identifiers, but it does not close the devinfo-construction gap.
+
+### 5. Updated conclusion and next gate
+
+The kernel FDT path is now partially traced: `xboot_info.bi_fdt` → `bop_init()` / `bop_relocate()` → `prom_init()`; `/chosen` properties are separately copied into boot properties. The complete FDT-to-devinfo construction and property-preservation path remains open. Do not infer that the full device tree is imported merely because `/chosen` boot properties are imported. Next inspect the implementation of `prom_init()`, the FDT PROM operations, and the devinfo population path, then validate the Pi 5 live FDT.
