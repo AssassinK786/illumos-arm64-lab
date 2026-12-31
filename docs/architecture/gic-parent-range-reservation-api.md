@@ -177,7 +177,18 @@ Concurrency tests should use the kernel test facilities available in this tree. 
 5. Add kernel-oriented tests for interval validation, batch publication, token ownership, and concurrency.
 6. Add MIP as a separate driver change after the parent API is stable.
 
-## 7. Evidence and limits
+## 7. Additional source findings to carry into implementation
+
+The detailed GICv3 MBI audit confirms two adjacent hardening requirements:
+
+- The current MBI range parser computes `base + count - 1` in 32-bit arithmetic and performs its explicit overflow check only afterward. The new shared validator must use a widened exclusive endpoint before any endpoint comparison or diagnostic formatting. The existing parser should delegate to that validator or be corrected in the same change.
+- The MBI arena setup ignores the return value from `vmem_add()` for ranges after the first. A failed add must prevent MBI enablement and trigger cleanup; otherwise the advertised MBI range set and allocator contents can diverge.
+- `ndi_irm_create()` failure is currently treated as optional (the MBI path continues with a null IRM pool). The migration must preserve that policy unless a separate design decision changes it. Cleanup should destroy an IRM pool only when creation succeeded.
+- `gicv3_detach()` explicitly always returns `DDI_FAILURE`, matching the GICv2m detach refusal. The MBI reservation therefore remains provider-lifetime state in the current design; no MBI release callback is needed for the existing detach path.
+
+These findings are source-level observations. They do not establish that the current code has been built or exercised on hardware.
+
+## 8. Evidence and limits
 
 This design is based on source inspection of `arm64-gate`, specifically:
 
@@ -186,4 +197,4 @@ This design is based on source inspection of `arm64-gate`, specifically:
 - `usr/src/uts/armv8/io/gicthree.c`
 - `usr/src/uts/armv8/io/gicv2m.c`
 
-It is a design artifact, not a kernel implementation or build result. Provider-specific GICv3 SPI bounds and complete MBI failure-unwind details must be confirmed against the current source before code changes.
+It is a design artifact, not a kernel implementation or build result. GICv3 uses `gc_maxsources` as the inclusive upper bound in its MBI parser; implementation must confirm that this field accurately represents the provider's implemented SPI ceiling for all supported configurations. MBI cleanup details must be implemented and reviewed alongside the reservation change.
