@@ -84,6 +84,9 @@ class RangeValidationTests(unittest.TestCase):
         bad = MipConfig((MsiRange("gicv2", GICV2_SPI_MAX, 2, 0),), 0)
         with self.assertRaises(MipConfigError):
             MipVectorAllocator(bad)
+        bad = MipConfig((MsiRange("gicv2", 128, 1, "0"),), 0)
+        with self.assertRaises(MipConfigError):
+            MipVectorAllocator(bad)
 
     def test_model_capacity_is_bounded(self):
         with self.assertRaises(MipConfigError):
@@ -97,7 +100,8 @@ class RangeValidationTests(unittest.TestCase):
         register_ranges_with_rollback(config, lambda *args: registered.append(args) or True,
                                       lambda *args: True)
         self.assertEqual(registered, [("gicv2", 255, 8, 4)])
-        self.assertFalse(hasattr(alloc, "set_offset"))
+        self.assertIs(alloc.config, config)
+        self.assertEqual(alloc.msi_offset, 8)
 
     def test_registration_compensation_is_reverse_order_and_not_atomic(self):
         config = parse_ranges([
