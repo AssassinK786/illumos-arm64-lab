@@ -491,3 +491,50 @@ Still unproven:
 - Whether `prom_fdt_walk()` is called by any relevant boot-time path on this branch.
 
 These gaps must be resolved before claiming that generic MSI or fixed-interrupt DDI code can consume the Pi 5 RP1/MIP properties.
+
+
+## Follow-up source audit — ARM64 DDI startup and PROM property access
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+Sources inspected:
+- `usr/src/uts/armv8/os/startup.c`, blob `cfe727a208ffc0918e65fbb4aff9d6fcf4dda8f8`
+- `usr/src/uts/armv8/os/ddi_impl.c`, blob `e94031bf3cbe5c279fd194b008cd17a8fd10dad6`
+- `usr/src/uts/common/os/devcfg.c`, blob `2621995ceaf7f40c7bf1f1a60f430c4f4a8c288e`
+
+### 1. Kernel startup enters DDI setup after early initialization
+
+ARM64 `startup.c` states that it creates the kernel device tree by creating rootnex and then invoking bus-specific probe code. It calls `setup_ddi()`. This establishes the high-level boot sequence, but the rootnex constructor is not in that startup excerpt.
+
+### 2. ARM64 platform DDI setup is not a general FDT-to-devinfo walk
+
+The ARM64 implementation's `impl_setup_ddi()`:
+- Creates and binds a synthetic `ramdisk` child under `ddi_root_node()`.
+- Reads boot properties for ramdisk bounds.
+- Calls `get_boot_properties()` and `get_console_font()`.
+- Optionally creates the UEFI framebuffer node.
+- Finally invokes `impl_bus_initialprobe()`.
+
+The inspected function does not call `prom_fdt_walk()` or enumerate every FDT node into devinfo. `impl_bus_initialprobe()` runs registered bus-probe callbacks; it does not itself define how those callbacks enumerate firmware nodes. This narrows the search to rootnex setup and the registered bus-probe implementations.
+
+### 3. A direct PROM property-reading helper exists
+
+In ARM64 `ddi_impl.c`, `getlongprop_buf()` calls `prom_getproplen(nodeid, name)`, bounds-checks the returned size against the supplied buffer, and then calls `prom_getprop(nodeid, name, buf)`. It adds a terminating NUL for the `name` property when required.
+
+This is a concrete PROM-backed property access path for callers that already possess a PROM node ID. It does not, by itself, show that generic `ddi_prop_lookup_common()` falls back to PROM or that properties are copied onto every devinfo node.
+
+### 4. Persistent devinfo mapping is still caller-driven
+
+The common `devcfg.c` allocation and map code remains as previously traced: a caller supplies the node ID to `i_ddi_alloc_node()`; a persistent dip is published through `i_ddi_add_devimap()` when linked; `e_ddi_nodeid_to_dip()` only resolves existing entries. The new startup trace does not identify a general FDT enumerator or prove that PCIe2, MIP0, or RP1 are instantiated as persistent dips.
+
+### 5. Consequence for MIP/RP1 integration
+
+There are now two distinct mechanisms evidenced in the ARM64 code:
+- Direct PROM property reads by code that already has a `pnode_t`.
+- DDI property lookup on a `dev_info_t`, which requires a dip and its property state.
+
+Do not conflate them. Generic PCI MSI routing operates on devinfo nodes and DDI properties; the presence of a working FDT-backed PROM API is not sufficient to prove that the PCIe2 `msi-parent` or RP1 child interrupt properties are visible to that path.
+
+### Remaining source work
+
+The next audit must identify the actual `setup_ddi()` / rootnex creation implementation and the bus-probe callbacks registered on ARM64, then trace their firmware-node enumeration and property population. The generic DDI property implementation and its PROM fallback (if any) must also be located on this branch. No complete FDT-to-devinfo pipeline is claimed, and no kernel or hardware validation was performed.
