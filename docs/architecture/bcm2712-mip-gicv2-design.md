@@ -606,3 +606,21 @@ The PCIe endpoint is separately enumerated from configuration space; its request
 5. Keep the RP1 child two-cell interrupt translation design separate from the PCIe MSI/MIP controller path.
 
 This is a substantial source-level closure of the FDT-to-devinfo/property gap, not a claim of successful Pi 5 boot or working MIP interrupts.
+
+## MSI parent resolution and GICv2 range ownership audit
+
+Source audit pinned to `richlowe/illumos-gate:arm64-gate`:
+
+- `usr/src/uts/armv8/os/ddi_impl.c` (blob `e94031bf3cbe5c279fd194b008cd17a8fd10dad6`): the simple `msi-parent` path reads one phandle from the bridge dip, resolves it through `e_ddi_nodeid_to_dip()`, verifies the target has `msi-controller`, extracts the requesting endpoint's PCI RID, and stores that RID as the MSI DeviceID. There is no RID translation in this simple path. The resolved controller hierarchy is attached before interrupt operations are dispatched. A missing devinfo mapping or missing `msi-controller` property is a hard resolution failure.
+- `map_msi()` checks `msi-map` first, then `msi-parent`, then falls back to the parent nexus walk. For the Pi 5 PCIe2 node described by Linux's `msi-parent = <&mip0>`, the expected path is the simple `msi-parent` branch, provided the live FDT and devinfo tree expose both nodes and the MIP node has `msi-controller`.
+- `usr/src/uts/armv8/io/gictwo.c` (blob `28454340826198e3994c851e21018e714545341e`): GICv2's MSI-range registry is a mutex-protected linked list. Registration allocates and appends a base/count pair without checking overlap, duplicate registration, INTID bounds, or ownership. Unregistration removes the first exact base/count match; a missing match panics. `gicv2_is_msi_spi()` treats an INTID as MSI-owned when it falls in any registered half-open interval.
+- GICv2 `GETTARGET` and `SETTARGET` reject SPIs in registered MSI ranges with `DDI_ENOTSUP`. This protects registered MSI SPIs from CPU retargeting, but it is not an allocation-conflict check and does not prevent overlapping range registrations.
+- `usr/src/uts/aarch64/io/pci/pci_common.c` (blob `9b2947e275791d9879971ba6a12a2968d2884c77`): MSI/MSI-X enable first calls the controller's `DDI_INTROP_ENABLE` to obtain message address/data. It then programs PCI MSI state. If PCI configuration or mode enable fails, it masks/unconfigures PCI state as applicable and calls controller `DDI_INTROP_DISABLE`. A MIP implementation must therefore make controller enable/disable idempotent enough to support this rollback path and release any allocated vector/message state on disable.
+
+### Consequences for the MIP implementation
+
+1. MIP attach must validate its GIC parent mapping and register only a validated, non-overlapping parent SPI interval. The existing GICv2 registration API cannot report failure and does not enforce exclusivity, so MIP-side validation alone is insufficient if other child drivers can register ranges concurrently; the GIC API likely needs a checked registration contract or a centralized ownership policy.
+2. MIP controller interrupt allocation must map the endpoint RID (DeviceID) and MSI message data to a valid MIP slot. The simple `msi-parent` path supplies the unmodified RID; it does not provide a Linux-style `msi-map` translation.
+3. The controller must preserve allocation state across ENABLE/DISABLE rollback. Do not assume PCI config programming succeeds after controller ENABLE.
+4. GICv2's target exclusion is only effective after range registration. It does not establish that a range is unique or within the implemented SPI domain.
+5. The source-level path is now traced, but the live Pi 5 FDT, actual RP1 RID, MIP attach order, and runtime interrupt delivery remain unverified. No hardware or kernel-build validation is claimed.
