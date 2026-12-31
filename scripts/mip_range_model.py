@@ -1,23 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side model for BCM2712 MIP MSI range validation and allocation.
 
-This is a design/test model, not an illumos driver and not copied from Linux.
-The pinned Pi 5 DTS currently describes one range per MIP instance.
-Tuple-order local indices below are a proposed multi-range contract, not behavior
-established by the pinned driver or firmware.
+This is a design/test model, not an illumos driver. The pinned Pi 5 DTS and
+Linux driver describe one range per MIP instance. Tuple-order local numbering
+is a proposed multi-range contract, not established firmware behavior.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable
 
 UINT32_MAX = (1 << 32) - 1
-GIC_SPI = 0
+GICV2_SPI_MIN = 0
+# GICv2 architected INTIDs end at 1019; DT SPI numbers are INTID - 32.
+GICV2_SPI_MAX = 1019 - 32
 IRQ_TYPE_EDGE_RISING = 4
+MAX_MODEL_VECTORS = 1 << 16
 
 
 class MipConfigError(ValueError):
-    """Invalid firmware description or unsupported range topology."""
+    """Invalid firmware description, allocation request, or range topology."""
+
+
+def _u32(value: int, field: str) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= UINT32_MAX:
+        raise MipConfigError(f"{field} must be an unsigned 32-bit integer")
+
+
+def _positive_int(value: int, field: str) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise MipConfigError(f"{field} must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,17 @@ class MsiRange:
 
 
 @dataclass(frozen=True)
+class MipConfig:
+    """Validated ranges and the single offset used by every model operation."""
+    ranges: tuple[MsiRange, ...]
+    msi_offset: int
+
+    @property
+    def capacity(self) -> int:
+        return sum(segment.count for segment in self.ranges)
+
+
+@dataclass(frozen=True)
 class Vector:
     local_index: int
     message_data: int
@@ -38,80 +61,95 @@ class Vector:
     trigger: int
 
 
-def _u32(value: int, field: str) -> None:
-    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= UINT32_MAX:
-        raise MipConfigError(f"{field} must be an unsigned 32-bit integer")
+def _validate_segments(ranges: tuple[MsiRange, ...], msi_offset: int) -> None:
+    _u32(msi_offset, "msi_offset")
+    if not ranges:
+        raise MipConfigError("at least one msi-ranges tuple is required")
+    expected_local = 0
+    for index, segment in enumerate(ranges):
+        if not isinstance(segment, MsiRange):
+            raise MipConfigError(f"range {index} is not an MsiRange")
+        if not isinstance(segment.parent, str) or not segment.parent:
+            raise MipConfigError(f"range {index} has an invalid parent")
+        _u32(segment.gic_spi_base, f"range {index} base")
+        _positive_int(segment.count, f"range {index} count")
+        _u32(segment.trigger, f"range {index} trigger")
+        if segment.trigger != IRQ_TYPE_EDGE_RISING:
+            raise MipConfigError(f"range {index} must use edge-rising trigger")
+        if segment.local_start != expected_local:
+            raise MipConfigError("local ranges must be dense, ordered, and non-overlapping")
+        last_spi = segment.gic_spi_base + msi_offset + segment.count - 1
+        if segment.gic_spi_base + msi_offset < GICV2_SPI_MIN or last_spi > GICV2_SPI_MAX:
+            raise MipConfigError(f"range {index} is outside the GICv2 SPI domain")
+        if expected_local + msi_offset + segment.count - 1 > UINT32_MAX:
+            raise MipConfigError("message-data arithmetic overflows")
+        for old in ranges[:index]:
+            if old.parent == segment.parent:
+                old_start = old.gic_spi_base + msi_offset
+                old_end = old_start + old.count
+                new_start = segment.gic_spi_base + msi_offset
+                new_end = new_start + segment.count
+                if new_start < old_end and old_start < new_end:
+                    raise MipConfigError("overlapping parent interrupt ranges")
+        expected_local += segment.count
+        if expected_local > MAX_MODEL_VECTORS:
+            raise MipConfigError(f"model capacity exceeds {MAX_MODEL_VECTORS} vectors")
 
 
 def parse_ranges(
     tuples: Iterable[tuple[str, int, int, int]],
     *,
     msi_offset: int = 0,
-) -> tuple[MsiRange, ...]:
-    """Validate tuples of (parent-phandle-name, GIC SPI base, trigger, count).
-
-    Local message-data indices are assigned consecutively in tuple order.
-    Parent interrupt ranges remain independent; holes are never reserved.
-    """
+) -> MipConfig:
+    """Parse (parent-name, GIC SPI base, trigger, count) tuples."""
     _u32(msi_offset, "msi_offset")
     result: list[MsiRange] = []
     local = 0
     for index, item in enumerate(tuples):
-        if len(item) != 4:
-            raise MipConfigError(f"tuple {index} must contain parent, base, trigger, count")
-        parent, base, trigger, count = item
+        try:
+            if len(item) != 4:
+                raise MipConfigError(f"tuple {index} must contain parent, base, trigger, count")
+            parent, base, trigger, count = item
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, MipConfigError):
+                raise
+            raise MipConfigError(f"tuple {index} is malformed") from exc
         if not isinstance(parent, str) or not parent:
             raise MipConfigError(f"tuple {index} has an invalid parent")
         _u32(base, f"tuple {index} base")
         _u32(trigger, f"tuple {index} trigger")
-        _u32(count, f"tuple {index} count")
-        if count == 0:
-            raise MipConfigError(f"tuple {index} has zero count")
-        if trigger != IRQ_TYPE_EDGE_RISING:
-            raise MipConfigError(f"tuple {index} must use edge-rising trigger")
-        # The MIP implementation and GIC fwspec use 32-bit cells.
-        if base + msi_offset + count - 1 > UINT32_MAX:
-            raise MipConfigError(f"tuple {index} parent GIC SPI arithmetic overflows")
-        if local + count > UINT32_MAX + 1:
-            raise MipConfigError("local vector namespace overflows")
-        if local + msi_offset + count - 1 > UINT32_MAX:
-            raise MipConfigError("message-data arithmetic overflows")
-        candidate = MsiRange(parent, base, count, local, trigger)
-        for old in result:
-            if old.parent == parent:
-                a0, a1 = old.gic_spi_base, old.gic_spi_base + old.count
-                b0, b1 = base, base + count
-                if max(a0, b0) < min(a1, b1):
-                    raise MipConfigError("overlapping parent interrupt ranges")
-        result.append(candidate)
+        _positive_int(count, f"tuple {index} count")
+        result.append(MsiRange(parent, base, count, local, trigger))
         local += count
-    if not result:
-        raise MipConfigError("at least one msi-ranges tuple is required")
-    return tuple(result)
+    config = MipConfig(tuple(result), msi_offset)
+    _validate_segments(config.ranges, config.msi_offset)
+    return config
 
 
-def register_ranges_atomically(
-    ranges: tuple[MsiRange, ...],
-    register,
-    unregister,
-    *,
-    msi_offset: int = 0,
+def register_ranges_with_rollback(
+    config: MipConfig,
+    register: Callable[[str, int, int, int], object],
+    unregister: Callable[[str, int, int, int], object],
 ) -> None:
-    """Register each shifted parent interval, rolling back in reverse on failure.
+    """Sequential registration with best-effort reverse compensation.
 
-    Callbacks accept (parent, base, count, trigger). A false return is failure.
-    This models a proposed checked parent API. Existing illumos GICv2 callbacks
-    are void advisory range-registration operations and cannot report failure.
+    This is NOT atomic: intermediate registrations may be observable. A callback
+    returning False or raising is required to have made no partial change.
+    Existing illumos GICv2 range callbacks are void and do not implement this
+    checked contract. A production API needs locked batch publication and
+    ownership-aware release, rather than this helper.
     """
-    _u32(msi_offset, "msi_offset")
+    if not isinstance(config, MipConfig):
+        raise MipConfigError("config must be a validated MipConfig")
+    _validate_segments(config.ranges, config.msi_offset)
     completed: list[tuple[str, int, int, int]] = []
     try:
-        for segment in ranges:
-            base = segment.gic_spi_base + msi_offset
-            _u32(base, "registered parent GIC SPI base")
-            if register(segment.parent, base, segment.count, segment.trigger) is False:
+        for segment in config.ranges:
+            args = (segment.parent, segment.gic_spi_base + config.msi_offset,
+                    segment.count, segment.trigger)
+            if register(*args) is False:
                 raise MipConfigError("parent range registration failed")
-            completed.append((segment.parent, base, segment.count, segment.trigger))
+            completed.append(args)
     except Exception as original:
         rollback_errors = []
         for args in reversed(completed):
@@ -122,21 +160,22 @@ def register_ranges_atomically(
                 rollback_errors.append((args, str(rollback_error)))
         if rollback_errors:
             raise MipConfigError(
-                f"registration failed and rollback was incomplete: {rollback_errors}"
+                f"registration failed and compensation was incomplete: {rollback_errors}"
             ) from original
         raise
 
 
 class MipVectorAllocator:
-    """Small deterministic allocator model for MSI blocks and MSI-X vectors."""
+    """Deterministic allocator model for MSI blocks and individual MSI-X vectors."""
 
-    def __init__(self, ranges: tuple[MsiRange, ...], *, msi_offset: int = 0):
-        if not ranges:
-            raise MipConfigError("ranges cannot be empty")
-        _u32(msi_offset, "msi_offset")
-        self.ranges = ranges
-        self.msi_offset = msi_offset
-        self.capacity = max(r.local_start + r.count for r in ranges)
+    def __init__(self, config: MipConfig):
+        if not isinstance(config, MipConfig):
+            raise MipConfigError("allocator requires a validated MipConfig")
+        _validate_segments(config.ranges, config.msi_offset)
+        self.config = config
+        self.ranges = config.ranges
+        self.msi_offset = config.msi_offset
+        self.capacity = config.capacity
         self._used = [False] * self.capacity
         self._allocations: dict[int, int] = {}
 
@@ -147,11 +186,14 @@ class MipVectorAllocator:
         raise MipConfigError("local vector is not covered by a parent range")
 
     def translate(self, local: int) -> Vector:
+        if not isinstance(local, int) or isinstance(local, bool) or not 0 <= local < self.capacity:
+            raise MipConfigError("local vector index is outside the configured range")
         segment = self._segment_for(local)
         parent_spi = segment.gic_spi_base + (local - segment.local_start) + self.msi_offset
         message_data = local + self.msi_offset
-        _u32(parent_spi, "translated parent GIC SPI")
         _u32(message_data, "message data")
+        if not GICV2_SPI_MIN <= parent_spi <= GICV2_SPI_MAX:
+            raise MipConfigError("translated parent SPI is outside the GICv2 domain")
         return Vector(local, message_data, segment.parent, parent_spi, segment.trigger)
 
     def _reserve(self, start: int, count: int) -> int:
@@ -165,11 +207,12 @@ class MipVectorAllocator:
         return start
 
     def allocate_msi(self, count: int) -> int:
-        """Allocate aligned power-of-two contiguous MSI vectors in one segment."""
-        if count <= 0 or count & (count - 1):
-            raise MipConfigError("MSI count must be a positive power of two")
+        """Allocate an aligned power-of-two block; message data must be aligned."""
+        _positive_int(count, "MSI count")
+        if count & (count - 1):
+            raise MipConfigError("MSI count must be a power of two")
         for start in range(0, self.capacity - count + 1):
-            if start % count:
+            if (start + self.msi_offset) % count:
                 continue
             end = start + count
             try:
@@ -191,6 +234,9 @@ class MipVectorAllocator:
         raise MipConfigError("no MSI-X vector available")
 
     def free(self, start: int, count: int) -> None:
+        if not isinstance(start, int) or isinstance(start, bool):
+            raise MipConfigError("allocation start must be an integer")
+        _positive_int(count, "allocation count")
         if self._allocations.get(start) != count:
             raise MipConfigError("free does not match a live allocation")
         del self._allocations[start]
