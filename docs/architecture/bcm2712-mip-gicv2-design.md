@@ -646,7 +646,7 @@ The GICv2 and GICv3 target-exclusion checks compare the requested `intid` direct
 
 For the Pi 5 MIP ranges:
 - MIP0 DT/GIC SPI base 128 corresponds to architected INTID base 160; register `[160, 224)` (64 entries).
-- MIP1 DT/GIC SPI base 247 corresponds to architected INTID base 279; register `[279, 287)` (8 entries).
+- MIP1 DT/GIC SPI base 247 with MSI offset 8 maps to parent SPI base 255, hence architected INTID base 287; register `[287, 295)` (8 entries).
 
 This corrects a potential unit mismatch in any future implementation: keep DT SPI base, parent SPI number, and architected INTID as explicitly named and separately converted values. Do not pass 128 or 247 directly to a registry that is queried with INTIDs.
 
