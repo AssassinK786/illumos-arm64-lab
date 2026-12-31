@@ -538,3 +538,71 @@ Do not conflate them. Generic PCI MSI routing operates on devinfo nodes and DDI 
 ### Remaining source work
 
 The next audit must identify the actual `setup_ddi()` / rootnex creation implementation and the bus-probe callbacks registered on ARM64, then trace their firmware-node enumeration and property population. The generic DDI property implementation and its PROM fallback (if any) must also be located on this branch. No complete FDT-to-devinfo pipeline is claimed, and no kernel or hardware validation was performed.
+
+
+## Follow-up source audit — root nexus, FDT devinfo enumeration, and PROM-backed DDI properties
+
+Reference: `richlowe/illumos-gate:arm64-gate`.
+
+Sources inspected:
+- `usr/src/uts/common/os/autoconf.c`, blob `b96aa4ab021f511d24e1ed0269ae0285aed28017`
+- `usr/src/uts/common/os/sunddi.c`, blob `24fbc477ddadb0d38b00c30a793bc459456551c8`
+- `usr/src/uts/armv8/os/ddi_impl.c`, blob `e94031bf3cbe5c279fd194b008cd17a8fd10dad6`
+- `usr/src/uts/armv8/io/rootnex.c`, blob `ac3be4fe7886f944aad712b00ce2a502449627d0`
+- `usr/src/uts/aarch64/io/pciex/pcierc/pcierc.c`, blob `325b71366cbb0960bf02545a205878e41c813cf2`
+- `usr/src/uts/aarch64/io/pciex/pcierc/pci_boot.c`, blob `3f6778d374c0026fbea898e7d4a2e5cca81290be`
+
+### 1. Root devinfo and rootnex creation path identified
+
+`setup_ddi()` in `autoconf.c` initializes node IDs, creates the root class, and calls `create_devinfo_tree()`. That function allocates `top_devinfo`, holds it, registers its persistent node ID, binds it to the `rootnex` major, and performs initial firmware-tree enumeration. Later `i_ddi_init_root()` initializes and attaches the rootnex driver to this already-created root dip.
+
+The ARMv8 rootnex driver installs `ddi_bus_prop_op` in its `bus_ops` table and implements the root nexus interrupt operation entry point. Rootnex attach initializes its state and adds static root properties.
+
+### 2. FDT-backed firmware nodes are explicitly materialized as devinfo children
+
+In `create_devinfo_tree()`, the `__aarch64__` branch checks for the boot property `acpi-root-tab`. If present, it selects the software-defined SID root path. Otherwise, it starts from `prom_nextnode(0)`, i.e. the PROM/FDT-backed path.
+
+The recursive `di_dfs()` helper calls `get_neighbors()`. That helper uses `prom_childnode()` and `prom_nextnode()`, reads each node's `name` with `prom_getproplen()` / `prom_getprop()`, checks node status, and calls `ddi_add_child(parent, name, nodeid, -1)`. The original PROM node ID is passed to DDI allocation. This closes the earlier producer question: FDT PROM node IDs are supplied to persistent devinfo allocation by the firmware-tree enumeration path, rather than being inferred by `i_ddi_alloc_node()`.
+
+Consequently, on the FDT boot path, firmware-described PCIe root-complex nodes can be represented as PROM-backed devinfo nodes, subject to the node's status/name checks and successful enumeration. This is source-path evidence; it is not yet proof that a particular live Pi 5 DTB contains the expected node identities and properties.
+
+### 3. Generic DDI property lookup does use PROM-backed properties
+
+The earlier property-path gap is now closed at the generic DDI layer. In `sunddi.c`:
+- `ddi_prop_search_common()` selects the parent's `bus_prop_op`; when the parent is not attached or the child is not initialized, it uses `ddi_bus_prop_op` as the proxy.
+- It invokes that operation for PROM-backed child nodes.
+- `ddi_bus_prop_op()` calls `impl_ddi_bus_prop_op()`.
+- `impl_ddi_bus_prop_op()` checks `ndi_dev_is_prom_node(ch_dip)`, then reads the property using `prom_getproplen()` and `prom_getprop()` for `DDI_DEV_T_ANY` / `DDI_DEV_T_NONE`, unless `DDI_PROP_NOTPROM` is set.
+- The returned PROM bytes are passed to `impl_fix_props()`. On this ARM64 branch, `impl_fix_props()` is currently an empty stub; integer-array decoding is performed by the generic DDI property decoder through `ddi_prop_fm_decode_ints()`.
+
+Thus a PROM-backed PCIe2 devinfo node can expose its firmware properties through normal DDI property lookup. This is the relevant mechanism for `msi-parent`, `reg`, `ranges`, and other numeric/string properties, assuming the live FDT has the properties and the caller uses a compatible DDI decoder.
+
+### 4. PCIe root-complex enumeration is a later, separate stage
+
+The ARM64 PCIe root-complex driver's `pcierc_bus_config()` handles `BUS_CONFIG_ALL`, `BUS_CONFIG_ONE`, and `BUS_CONFIG_DRIVER`. On its first qualifying request it calls `pci_enumerate(pdip)`, then finalizes PCIe fabric initialization. `pci_enumerate()` in `pci_boot.c` builds the PCI bus/resource tree and enumerates devices from PCI configuration space.
+
+This separates two levels:
+- Firmware enumeration creates the PCIe root-complex devinfo node and preserves its PROM node ID/properties.
+- PCI configuration-space enumeration creates the downstream PCI endpoint/bridge devinfo nodes.
+
+The RP1 endpoint therefore should not be assumed to be a direct FDT child dip; it is discovered by the PCIe root-complex enumeration stage.
+
+### 5. Consequence for the MIP property path
+
+The source chain is now established at the generic framework level:
+
+FDT node → FDT PROM `pnode_t` → `get_neighbors()` → `ddi_add_child()` → PROM-backed persistent devinfo dip → parent `bus_prop_op` / `ddi_bus_prop_op()` → `prom_getprop()` → DDI property decoder.
+
+The PCIe2 root-complex dip is therefore expected to expose its `msi-parent = <&mip0>` property to the generic MSI resolver on the FDT path, provided the live DTB retains the property and referenced phandle. The MIP0 node must also be represented as a PROM-backed dip for the phandle-to-node resolution path. The exact live Pi 5 FDT, complete phandle coverage, and runtime node identities remain unverified.
+
+The PCIe endpoint is separately enumerated from configuration space; its requester ID and the exact MIP0 association still require live enumeration evidence. The RP1 child interrupt domain remains a separate implementation requirement and is not supplied by generic PROM property lookup.
+
+### Remaining verification
+
+1. Validate the complete live FDT phandle set against the FDT PROM backend's strict phandle lookup assumptions.
+2. Confirm the live PCIe2, MIP0, and RP1 node properties and status values.
+3. Trace the PCIe root-complex node's exact parent/nexus attachment and ensure no platform-specific property operation bypasses the generic PROM path.
+4. Verify RP1's enumerated BDF/RID and the effective `msi-parent` resolution at runtime.
+5. Keep the RP1 child two-cell interrupt translation design separate from the PCIe MSI/MIP controller path.
+
+This is a substantial source-level closure of the FDT-to-devinfo/property gap, not a claim of successful Pi 5 boot or working MIP interrupts.
