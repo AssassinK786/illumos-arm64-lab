@@ -624,3 +624,68 @@ Source audit pinned to `richlowe/illumos-gate:arm64-gate`:
 3. The controller must preserve allocation state across ENABLE/DISABLE rollback. Do not assume PCI config programming succeeds after controller ENABLE.
 4. GICv2's target exclusion is only effective after range registration. It does not establish that a range is unique or within the implemented SPI domain.
 5. The source-level path is now traced, but the live Pi 5 FDT, actual RP1 RID, MIP attach order, and runtime interrupt delivery remain unverified. No hardware or kernel-build validation is claimed.
+
+## Follow-up design audit — parent range API, INTID units, and controller lifecycle
+
+Additional sources inspected on `richlowe/illumos-gate:arm64-gate`:
+
+- `usr/src/uts/armv8/sys/gic_ops.h`, blob `fa51c093559bdb090bc2e9c44cbc6411cc75eb02`
+- `usr/src/uts/armv8/io/gicv2m.c`, blob `eeb21fb75ad03d796654e71a8b942c2e11b00f6d`
+- `usr/src/uts/armv8/io/gictwo.c`, blob `28454340826198e3994c851e21018e714545341e`
+- `usr/src/uts/armv8/io/gicthree.c`, blob `5eef095b24c837d9947e75d417d2123f9d2e5e75`
+
+### 1. The range-registration weakness is in the shared parent interface, not only GICv2
+
+`gicv2m_parent_ops_t` declares `gpo_register_msi_range()` and `gpo_unregister_msi_range()` as `void` callbacks. Both GICv2 and GICv3 provide this same interface. The GICv2 implementation and GICv3 implementation both append a base/count record under a mutex without checking overlaps or range validity; both unregister by exact match and panic when no match exists. GICv3 also uses this registry for MBI-owned SPI exclusion. Therefore changing the callback to return an error is an interface-wide change: update the header, both GIC providers/wrappers, and every consumer (including GICv2m), not just the new MIP driver.
+
+Recommended contract: `int gpo_register_msi_range(ctx, base_intid, count)`, returning success only after validating nonzero count, overflow-safe end calculation, architectural SPI bounds, and no overlap with any registered interval. Keep unregister exact-match semantics but return an error rather than panic for an absent range unless the caller has an invariant that makes absence fatal. The validation and insertion must occur under the same registry lock.
+
+### 2. The parent registry uses architected GIC INTIDs, not SPI-relative numbers
+
+The GICv2 and GICv3 target-exclusion checks compare the requested `intid` directly against the registered `mr_base` / `mr_count` interval. The GICv2 parser supplies architected interrupt IDs to these operations. Therefore callers must register architected INTIDs.
+
+For the Pi 5 MIP ranges:
+- MIP0 DT/GIC SPI base 128 corresponds to architected INTID base 160; register `[160, 224)` (64 entries).
+- MIP1 DT/GIC SPI base 247 corresponds to architected INTID base 279; register `[279, 287)` (8 entries).
+
+This corrects a potential unit mismatch in any future implementation: keep DT SPI base, parent SPI number, and architected INTID as explicitly named and separately converted values. Do not pass 128 or 247 directly to a registry that is queried with INTIDs.
+
+### 3. Existing GICv2m attach provides a useful but incomplete template
+
+The existing `gicv2m_attach()`:
+- Requires `msi-controller` and exactly one register resource.
+- Requires its immediate parent to be the system PIC returned by `syspic_get_dip()`.
+- Obtains parent operations through `syspic_get_child_ops()`.
+- Maps the frame, derives/validates its SPI range, translates the doorbell register address through the parent range, creates a vmem allocator, and only then registers the range with the parent GIC.
+
+That sequence is a useful ordering model for MIP attach: validate parent and resources, compute the translated doorbell PA and all range values, initialize allocator/state, then atomically claim the parent interval. However, the current parent callback cannot reject a conflicting claim. The v2m range-bound check also computes `base + count - 1` in 32-bit arithmetic; a new checked API should use subtraction-based overflow-safe validation rather than copy that expression.
+
+### 4. MSI allocation and enable state must be separate
+
+The GICv2m implementation keeps per-requesting-device allocation state: interrupt type, first inum, count, contiguous MSI base or per-vector MSI-X array. ENABLE resolves the inum to a vector, configures the parent interrupt, installs the handler, and then publishes the MSI doorbell address/data into the DDI handle. DISABLE removes the handler; FREE returns allocations.
+
+For MIP, model at least:
+- A controller-instance allocator over the MIP's message-data slots.
+- Per-device allocation records keyed by the requesting `rdip` and allocation identity, with type, inum base/count, slot mapping, raw DeviceID/RID, and per-vector enabled/handler state.
+- MSI contiguous/aligned allocation constraints separately from independently allocated MSI-X slots.
+- An ENABLE path that installs/configures the parent GIC interrupt before the PCI framework programs the device.
+- A DISABLE path that safely removes the handler and disables the MIP slot; a FREE path that releases allocation only after vectors are disabled.
+
+Do not assume the Linux 61-vector RP1 child domain and the MIP's 64 message slots are interchangeable: they are separate allocation layers.
+
+### 5. Attach/detach and rollback requirements
+
+The existing GICv2m driver refuses detach, so its successful range registration has no normal detach rollback path. MIP should not blindly copy that policy without an explicit platform lifecycle decision. If MIP detach is supported, it must reject detach while allocations or enabled vectors remain, unregister the exact parent INTID range, then destroy allocator and MMIO state in a safe order. If detach is intentionally unsupported, document that explicitly and ensure all attach failures occur before successful parent registration or have a safe unregister rollback.
+
+The PCI framework can call controller DISABLE after a successful controller ENABLE if later PCI programming fails. Controller DISABLE must therefore be safe for this rollback and must not free the allocation prematurely; allocation release belongs to FREE. A failed ENABLE must unwind any partial handler, MIP-slot, and parent-GIC setup before returning failure.
+
+### Immediate implementation gate
+
+Before coding MIP:
+1. Decide whether to harden the shared GIC range-registration API (recommended) or prove and document a single-owner static platform invariant.
+2. Add unit tests for zero count, overflow, out-of-domain range, exact duplicate, partial overlap, adjacent non-overlap, and exact unregister.
+3. Lock down all range variables in INTID units at the parent interface boundary.
+4. Define per-device allocation identity and partial-enable rollback semantics.
+5. Only then implement MIP controller operations and the separate RP1 child interrupt nexus.
+
+No source code was changed in upstream illumos; this is a design/source audit update only. No build or hardware validation was performed.
