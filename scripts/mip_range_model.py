@@ -63,6 +63,8 @@ class Vector:
 
 def _validate_segments(ranges: tuple[MsiRange, ...], msi_offset: int) -> None:
     _u32(msi_offset, "msi_offset")
+    if not isinstance(ranges, tuple):
+        raise MipConfigError("ranges must be an immutable tuple")
     if not ranges:
         raise MipConfigError("at least one msi-ranges tuple is required")
     expected_local = 0
@@ -72,6 +74,7 @@ def _validate_segments(ranges: tuple[MsiRange, ...], msi_offset: int) -> None:
         if not isinstance(segment.parent, str) or not segment.parent:
             raise MipConfigError(f"range {index} has an invalid parent")
         _u32(segment.gic_spi_base, f"range {index} base")
+        _u32(segment.local_start, f"range {index} local start")
         _positive_int(segment.count, f"range {index} count")
         _u32(segment.trigger, f"range {index} trigger")
         if segment.trigger != IRQ_TYPE_EDGE_RISING:
